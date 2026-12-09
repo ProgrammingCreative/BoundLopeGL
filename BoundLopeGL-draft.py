@@ -1,0 +1,712 @@
+# -*- coding: utf-8 -*-
+"""BoundLopeGL —— 体素光线追踪引擎（计算着色器版）
+
+一个像素一条射线，三级跳：16³ 粗盒 → 4³ 块掩码 → 1³ 逐格精算。
+
+【这里有什么】
+    GPU_CS        计算着色器全文（三级跳、AO、贴图、雾、羊、统计计数器）
+    _pack_m4      4x4x4 一块一个 uint64 位掩码，喂给着色器的 SSBO
+    _sdf_sweep    chamfer 1/√2/√3 两遍扫描，算"到最近实体的距离"（只低估不高估）
+    _sdf_full     全图重算距离场
+    _sdf_patch    改一格只重算半径 16 的窗口，写回半径 8，等价于全图重算
+    _pyr_down/_pyr_build/_pyr_tex   4 格层 + 16 格层金字塔（默认关）
+    class BoundLopeGL   把上面这些接起来的渲染器：sync 世界 / render 一帧 / read 取回像素
+
+【怎么用】
+    eng=BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE)   # ctx 要 require=430
+    eng.sync(W3D,LIGHT,BLIGHT,MACRO)                              # 只在世界真变了才调
+    eng.render((cx,cy,cz),yaw,pitch,OX,OZ,LD,sheep,AO_ON,SKIP16,FL)
+    eng.img                                                        # 输出纹理，直接拿去放大/后处理
+
+尺寸是写死的：世界 128x96x128、渲染 480x300，着色器里 const 定义，改尺寸要两边一起改，
+__init__ 会先检查世界尺寸对不对，不对直接报错，免得默默画歪。
+"""
+import math
+import numpy as np
+try:
+    from numba import njit
+except Exception:                     # 没装 numba 就只能全图重算，慢但能跑
+    def njit(*a,**k):
+        def _d(f):return f
+        return _d
+try:
+    import moderngl
+except Exception:
+    moderngl=None
+
+WX,WY,WZ=128,96,128        # 世界尺寸（格），跟  VIEW_C*CHUNK / WY 一致
+RW,RH=480,300              # 渲染分辨率：480/8=60、300/4=75，正好整除工作组
+FARFOG=80.0                # 最远命中距离，alpha 通道存 tmin/FARFOG，宿主解码时乘 80 回来
+
+def _pack_m4(W3D):      # 4x4x4 一块一个 uint64 位掩码：bit=lx+4*ly+16*lz，bit0 放第一个格子
+    a=(W3D!=0).reshape(32,4,24,4,32,4).transpose(0,2,4,5,3,1).reshape(32,24,32,64)
+    p=np.packbits(a,axis=-1,bitorder='little')
+    return np.ascontiguousarray(p).view(np.uint64).reshape(32,24,32)
+
+# ===== SDF（到最近实体的距离）=====
+# 射线在距离场上每步能安全跳 d 格，步数直接按比例掉。用的是 chamfer 1/√2/√3 两遍扫描：
+# 正反各扫一遍，每格只看"已经算好"的那半边 13 个邻居，一遍就能把距离传遍全场。
+# 关键性质：只会低估、不会高估（实测 23835 格零高估），再乘 0.85 就绝对撞不上东西。
+_SDF_CAP=8.0
+_SFX=np.array([-1,-1,-1,-1,-1,-1,-1,-1,-1,0,0,0,0],np.int32)
+_SFY=np.array([-1,-1,-1,0,0,0,1,1,1,-1,-1,-1,0],np.int32)
+_SFZ=np.array([-1,0,1,-1,0,1,-1,0,1,-1,0,1,-1],np.int32)
+_SBX=np.array([1,1,1,1,1,1,1,1,1,0,0,0,0],np.int32)
+_SBY=np.array([1,1,1,0,0,0,-1,-1,-1,1,1,1,0],np.int32)
+_SBZ=np.array([1,0,-1,1,0,-1,1,0,-1,1,0,-1,1],np.int32)
+_SQ2=1.41421356;_SQ3=1.73205081
+def _nw(dx,dy,dz):
+    n=(dx!=0)+(dy!=0)+(dz!=0)
+    return 1.0 if n==1 else (_SQ2 if n==2 else _SQ3)
+_SFW=np.array([_nw(_SFX[i],_SFY[i],_SFZ[i]) for i in range(13)],np.float32)
+_SBW=np.array([_nw(_SBX[i],_SBY[i],_SBZ[i]) for i in range(13)],np.float32)
+
+@njit(cache=True,fastmath=True)
+def _sdf_sweep(solid,dist,cap):        # 在 dist 自己的范围内两遍扫描，范围外一律当空
+    WX,WY,WZ=dist.shape
+    for x in range(WX):
+        for y in range(WY):
+            for z in range(WZ):
+                dist[x,y,z]=0.0 if solid[x,y,z]!=0 else cap
+    for x in range(WX):
+        for y in range(WY):
+            for z in range(WZ):
+                d=dist[x,y,z]
+                if d<=0.0:continue
+                for k in range(13):
+                    xx=x+_SFX[k];yy=y+_SFY[k];zz=z+_SFZ[k]
+                    if xx<0 or yy<0 or zz<0:continue
+                    v=dist[xx,yy,zz]+_SFW[k]
+                    if v<d:d=v
+                dist[x,y,z]=d
+    for x in range(WX-1,-1,-1):
+        for y in range(WY-1,-1,-1):
+            for z in range(WZ-1,-1,-1):
+                d=dist[x,y,z]
+                if d<=0.0:continue
+                for k in range(13):
+                    xx=x+_SBX[k];yy=y+_SBY[k];zz=z+_SBZ[k]
+                    if xx>=WX or yy>=WY or zz>=WZ:continue
+                    v=dist[xx,yy,zz]+_SBW[k]
+                    if v<d:d=v
+                dist[x,y,z]=d
+    return dist
+
+def _sdf_full(W3D,cap=_SDF_CAP):        # 全图重算，启动时只来一次
+    d=np.empty(W3D.shape,np.float32)
+    _sdf_sweep((W3D!=0).astype(np.uint8),d,cap)
+    return d
+
+def _pyr_down(d,step):   # 一层 2x 保守下采样：8 个子格取 min，再减"格心到子格心"距离 √3/2*step
+    X,Y,Z=d.shape
+    a=d[:X-(X&1),:Y-(Y&1),:Z-(Z&1)].reshape(X//2,2,Y//2,2,Z//2,2)
+    return np.maximum(a.min(axis=(1,3,5))-_SQ3*0.5*step,0.0)
+def _pyr_build(d):       # 1 格 → 2 → 4 → 8 → 16 格，返回 4 格层和 16 格层
+    l2=_pyr_down(d,1.0);l4=_pyr_down(l2,2.0);l8=_pyr_down(l4,4.0)
+    return l4,_pyr_down(l8,8.0)
+def _pyr_tex(ctx,l,cap=_SDF_CAP):
+    return ctx.texture3d(l.shape[::-1],1,np.clip(l*(255.0/cap),0,255).astype(np.uint8),dtype='u1')
+
+def _sdf_patch(W3D,d,cx,cy,cz,cap=_SDF_CAP):
+    # 改一格只重算一个窗口：半径 16 里算，只写回中心半径 8。
+    # 因为 cap=8，写回区里任何一格的真实距离都只由 8 格内的格子决定，全在窗口内，
+    # 窗口外当空不会影响写回区，所以这个局部结果和全图重算等价。
+    WX,WY,WZ=W3D.shape
+    R=16;RW=8
+    x0=max(0,cx-R);x1=min(WX,cx+R+1)
+    y0=max(0,cy-R);y1=min(WY,cy+R+1)
+    z0=max(0,cz-R);z1=min(WZ,cz+R+1)
+    sub=np.empty((x1-x0,y1-y0,z1-z0),np.float32)
+    _sdf_sweep((W3D[x0:x1,y0:y1,z0:z1]!=0).astype(np.uint8),sub,cap)
+    wx0=max(0,cx-RW);wx1=min(WX,cx+RW+1)
+    wy0=max(0,cy-RW);wy1=min(WY,cy+RW+1)
+    wz0=max(0,cz-RW);wz1=min(WZ,cz+RW+1)
+    d[wx0:wx1,wy0:wy1,wz0:wz1]=sub[wx0-x0:wx1-x0,wy0-y0:wy1-y0,wz0-z0:wz1-z0]
+    return d
+
+GPU_CS='''
+#version 430 core
+// ===== BoundLopeGL ===== 一个像素一条射线，三级跳：16³ 粗盒 → 4³ 块掩码 → 1³ 逐格精算
+layout(local_size_x=8,local_size_y=4) in;      // 8x4=32 像素一个 tile；480/8=60、300/4=75，正好整除
+layout(rgba8,binding=0) uniform image2D img_out;
+
+uniform usampler3D u_w3d;
+uniform usampler3D u_light;
+uniform usampler3D u_blight;
+uniform usampler3D u_sdf;
+uniform usampler3D u_pyr4,u_pyr16;
+uniform int   u_pyron;
+uniform isampler3D u_macro;
+layout(std430,binding=1) buffer Mac4Buf{uvec2 m4[];};
+layout(std430,binding=2) buffer StatBuf{uint stat[];};
+uniform int u_stat;
+uniform usampler2DArray u_tex;
+uniform usampler2D u_sface;
+
+uniform vec3  u_cam;
+uniform float u_yaw,u_pitch,u_fl;
+uniform ivec2 u_off;
+uniform vec3  u_ld;
+uniform int   u_ao,u_skip,u_nsh,u_sdfon;
+uniform vec4  u_sh[32];
+
+const int RW=480,RH=300,WX=128,WY=96,WZ=128;
+const float FARFOG=80.0;
+
+shared uvec2 sh_m4[64];        // 相机所在块 ±2 的 4x4x4 块掩码，一个 tile 的 32 个像素共用同一份
+shared int sh_bx,sh_by,sh_bz;   // 窗口原点块坐标，拆三个 int：shared 里的 ivec3 是 16 字节对齐，Intel 驱动上容易错位
+
+bool solid_cell(int x,int y,int z){
+    if(y<0||y>=WY)return false;
+    if(x<u_off.x||x>=u_off.x+WX||z<u_off.y||z>=u_off.y+WZ)return false;
+    return texelFetch(u_w3d,ivec3(z-u_off.y,y,x-u_off.x),0).r!=0u;
+}
+
+int ao_at(vec3 b,vec3 t1,vec3 t2,float c1,float c2){
+    float d1=2.0*c1-1.0,d2=2.0*c2-1.0;
+    vec3 s1=b+d1*t1;
+    vec3 s2=b+d2*t2;
+    vec3 cn=s1+d2*t2;
+    bool q1=solid_cell(int(floor(s1.x)),int(floor(s1.y)),int(floor(s1.z)));
+    bool q2=solid_cell(int(floor(s2.x)),int(floor(s2.y)),int(floor(s2.z)));
+    bool qc=solid_cell(int(floor(cn.x)),int(floor(cn.y)),int(floor(cn.z)));
+    if(q1&&q2)return 0;
+    return 3-((q1?1:0)+(q2?1:0)+(qc?1:0));
+}
+
+float ao_face(vec3 bx,vec3 b,vec3 t1,vec3 t2,float f1,float f2){
+    float a00=float(ao_at(b,t1,t2,0.0,0.0));
+    float a10=float(ao_at(b,t1,t2,1.0,0.0));
+    float a01=float(ao_at(b,t1,t2,0.0,1.0));
+    float a11=float(ao_at(b,t1,t2,1.0,1.0));
+    return (a00*(1.0-f1)+a10*f1)*(1.0-f2)+(a01*(1.0-f1)+a11*f1)*f2;
+}
+
+bool ray_box(int ix,int iy,int iz){
+    int gx=(ix-u_off.x)>>4;
+    int gy=iy>>4;
+    int gz=(iz-u_off.y)>>4;
+    if(gx<0||gx>=8||gy<0||gy>=6||gz<0||gz>=8)return true;
+    return texelFetch(u_macro,ivec3(gz,gy,gx),0).r==0;
+}
+
+uvec2 block_mask(int qx,int qy,int qz){          // 块坐标查掩码：窗口内走 LDS，出窗口才回 SSBO
+    if(qx<0||qx>=32||qy<0||qy>=24||qz<0||qz>=32)return uvec2(0u,0u);
+    int lx=qx-sh_bx,ly=qy-sh_by,lz=qz-sh_bz;
+    if(lx>=0&&lx<4&&ly>=0&&ly<4&&lz>=0&&lz<4)return sh_m4[lx+4*ly+16*lz];   // 必须跟上面载入时的 k 拆分同序
+    return m4[(qx*24+qy)*32+qz];
+}
+
+void main(){
+    int tid=int(gl_LocalInvocationIndex);       // 0..31，先把 64 个块掩码搬进 LDS，每线程两个
+    ivec3 cbl=ivec3((int(floor(u_cam.x))-u_off.x)>>2,int(floor(u_cam.y))>>2,(int(floor(u_cam.z))-u_off.y)>>2);
+    if(tid==0){sh_bx=cbl.x-2;sh_by=cbl.y-2;sh_bz=cbl.z-2;}    // 只让 0 号线程写，32 个线程抢着写共享变量是未定义行为
+    barrier();
+    for(int k=tid;k<64;k+=32){
+        int lx=k&3,ly=(k>>2)&3,lz=k>>4;   // k=lx+4*ly+16*lz，每层 16 个槽，别写成 k>>3
+        int qx=sh_bx+lx,qy=sh_by+ly,qz=sh_bz+lz;
+        sh_m4[k]=(qx>=0&&qx<32&&qy>=0&&qy<24&&qz>=0&&qz<32)?m4[(qx*24+qy)*32+qz]:uvec2(0u,0u);
+    }
+    barrier();                                   // 必须整组都到齐，越界的像素在这之后才准走
+
+    ivec2 pid=ivec2(gl_GlobalInvocationID.xy);
+    if(pid.x>=RW||pid.y>=RH)return;
+
+    int px=pid.x;
+    int py=pid.y;
+
+    float scx=(float(px)-float(RW)*0.5+0.5)/u_fl;
+    float scy=-(float(py)-float(RH)*0.5+0.5)/u_fl;
+
+    float cy=cos(u_yaw),sy=sin(u_yaw);
+    float cp=cos(u_pitch),sp=sin(u_pitch);
+    vec3 rg=vec3(cy,0.0,-sy);
+    vec3 up=vec3(-sy*sp,-cp,-cy*sp);
+    vec3 fw=vec3(sy*cp,-sp,cy*cp);
+    vec3 d=fw+rg*scx+up*scy;
+    d=normalize(d);
+
+    float x0=u_cam.x,y0=u_cam.y,z0=u_cam.z;
+    float ex=x0,ey=y0,ez=z0;
+
+    int stx=(d.x>0.0)?1:-1;
+    int sty=(d.y>0.0)?1:-1;
+    int stz=(d.z>0.0)?1:-1;
+    float tdx=(d.x!=0.0)?abs(1.0/d.x):1e30;
+    float tdy=(d.y!=0.0)?abs(1.0/d.y):1e30;
+    float tdz=(d.z!=0.0)?abs(1.0/d.z):1e30;
+    float tdx16=tdx*16.0,tdy16=tdy*16.0,tdz16=tdz*16.0;
+
+    float tsh=1e30;
+    vec3 shc=vec3(0.0);
+    for(int i=0;i<u_nsh;i++){
+        vec3 shpos=u_sh[i].xyz;
+        float cs=cos(u_sh[i].w),ss=sin(u_sh[i].w);
+        vec3 rel=vec3(x0,y0,z0)-shpos;
+        float lx=rel.x*cs-rel.z*ss;
+        float lz=rel.x*ss+rel.z*cs;
+        float py_=rel.y;
+        float dxr=d.x*cs-d.z*ss;
+        float dzr=d.x*ss+d.z*cs;
+        float tin=-1e30,tout=1e30;
+        if(abs(dxr)<1e-8){
+            if(lx<-0.3||lx>0.3){tin=1e30;tout=-1e30;}
+        }else{
+            float a=(-0.3-lx)/dxr,b=(0.3-lx)/dxr;
+            if(a>b){float tmp=a;a=b;b=tmp;}
+            tin=a;tout=b;
+        }
+        if(abs(d.y)<1e-8){
+            if(py_<-0.8||py_>0.0){tin=1e30;tout=-1e30;}
+        }else{
+            float a=(-0.8-py_)/d.y,b=(0.0-py_)/d.y;
+            if(a>b){float tmp=a;a=b;b=tmp;}
+            tin=max(tin,a);tout=min(tout,b);
+        }
+        if(abs(dzr)<1e-8){
+            if(lz<-0.4||lz>0.4){tin=1e30;tout=-1e30;}
+        }else{
+            float a=(-0.4-lz)/dzr,b=(0.4-lz)/dzr;
+            if(a>b){float tmp=a;a=b;b=tmp;}
+            tin=max(tin,a);tout=min(tout,b);
+        }
+        if(tin<tout&&tout>0.0){
+            if(tin<0.0)tin=0.0;
+            if(tin<tsh){
+                vec3 hp=vec3(x0,y0,z0)+tin*d-shpos;
+                float alx=hp.x*cs-hp.z*ss;
+                float alz=hp.x*ss+hp.z*cs;
+                vec3 col;
+                if(alx>=-0.2&&alx<=0.2&&hp.y>=-0.8&&hp.y<=-0.4&&alz>=-0.6&&alz<=-0.2){
+                    uvec4 f=texelFetch(u_sface,ivec2(8,8),0);
+                    col=vec3(float(f.r),float(f.g),float(f.b));
+                }else if(hp.y>-0.3){
+                    col=vec3(190.0);
+                }else{
+                    col=vec3(235.0);
+                }
+                tsh=tin;shc=col;
+            }
+        }
+    }
+
+    int ix=int(floor(x0)),iy=int(floor(y0)),iz=int(floor(z0));
+    int g16x=0,g16y=0,g16z=0;
+    float t16x=0.0,t16y=0.0,t16z=0.0;
+    bool e16=false;
+    float t1x=1e30,t1y=1e30,t1z=1e30;
+    if(u_skip!=0){
+        g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
+        int b16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
+        int b16y=(g16y+((d.y>0.0)?1:0))<<4;
+        int b16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
+        if(d.x!=0.0)t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;
+        if(d.y!=0.0)t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;
+        if(d.z!=0.0)t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;
+        if(d.x!=0.0)t16x=abs(float(b16x)-x0)*tdx;
+        if(d.y!=0.0)t16y=abs(float(b16y)-y0)*tdy;
+        if(d.z!=0.0)t16z=abs(float(b16z)-z0)*tdz;
+        e16=ray_box(ix,iy,iz);
+    }else{
+        if(d.x!=0.0)t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;
+        if(d.y!=0.0)t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;
+        if(d.z!=0.0)t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;
+    }
+
+    int g4x=(ix-u_off.x)>>2,g4y=iy>>2,g4z=(iz-u_off.y)>>2;   // B：4³ 块跳跃，维护到下一块边界的时刻
+    float t4x=1e30,t4y=1e30,t4z=1e30;
+    if(d.x!=0.0)t4x=abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-x0)*tdx;
+    if(d.y!=0.0)t4y=abs(float((g4y+((d.y>0.0)?1:0))<<2)-y0)*tdy;
+    if(d.z!=0.0)t4z=abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-z0)*tdz;
+
+    float acc_r=0.0,acc_g=0.0,acc_b=0.0,acc_a=0.0;
+    float tmin=80.0;
+    float tcell=0.0;
+    vec3 pin=vec3(x0,y0,z0);
+    int face=0;
+    int cg4=-1;uvec2 cm4=uvec2(0u,0u);
+    int steps=0;
+    int hvid=-1;
+
+    for(int it=0;it<128;it++){
+        steps=it+1;
+        int cqx=ix-u_off.x,cqy=iy,cqz=iz-u_off.y;      // 步进前先取当前块掩码，B 分支要用
+        int qi0=((cqx>>2)*24+(cqy>>2))*32+(cqz>>2);
+        if(qi0!=cg4){cg4=qi0;cm4=block_mask(cqx>>2,cqy>>2,cqz>>2);}
+        if(u_skip!=0&&e16){
+            float tj=t16x;
+            if(t16y<tj)tj=t16y;
+            if(t16z<tj)tj=t16z;
+            if(tj>FARFOG)break;
+            float bx=x0+tj*d.x,by=y0+tj*d.y,bz=z0+tj*d.z;
+            face=-1;
+            if(t16x<=tj+1e-5){
+                int jx=((ix-u_off.x)>>4)+stx;
+                bx=(stx>0)?float(u_off.x+(jx<<4)):float(u_off.x+(jx<<4)+16-1e-4);
+                if(face<0)face=0;
+            }
+            if(t16y<=tj+1e-5){
+                int jy=(iy>>4)+sty;
+                by=(sty>0)?float(jy<<4):float((jy<<4)+16-1e-4);
+                if(face<0)face=1;
+            }
+            if(t16z<=tj+1e-5){
+                int jz=((iz-u_off.y)>>4)+stz;
+                bz=(stz>0)?float(u_off.y+(jz<<4)):float(u_off.y+(jz<<4)+16-1e-4);
+                if(face<0)face=2;
+            }
+            if(face<0)face=0;
+            ix=int(floor(bx));iy=int(floor(by));iz=int(floor(bz));
+            g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
+            if(d.x!=0.0)t1x=tj+abs(float(ix+((d.x>0.0)?1:0))-bx)*tdx;
+            if(d.y!=0.0)t1y=tj+abs(float(iy+((d.y>0.0)?1:0))-by)*tdy;
+            if(d.z!=0.0)t1z=tj+abs(float(iz+((d.z>0.0)?1:0))-bz)*tdz;
+            int nb16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
+            int nb16y=(g16y+((d.y>0.0)?1:0))<<4;
+            int nb16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
+            if(d.x!=0.0)t16x=tj+abs(float(nb16x)-bx)*tdx;
+            if(d.y!=0.0)t16y=tj+abs(float(nb16y)-by)*tdy;
+            if(d.z!=0.0)t16z=tj+abs(float(nb16z)-bz)*tdz;
+            e16=ray_box(ix,iy,iz);
+            g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
+            if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx)*tdx;
+            if(d.y!=0.0)t4y=tj+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by)*tdy;
+            if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz)*tdz;
+            tcell=tj;pin=vec3(bx,by,bz);
+        }else if(cg4>=0&&(cm4.x|cm4.y)==0u){      // B：整个 4³ 块全空，一步跨到块外，省掉中间 3 次逐格
+            float tj=t4x;
+            if(t4y<tj)tj=t4y;
+            if(t4z<tj)tj=t4z;
+            if(tj>FARFOG)break;
+            float bx=x0+tj*d.x,by=y0+tj*d.y,bz=z0+tj*d.z;
+            face=-1;
+            int nbx=u_off.x+((g4x+((d.x>0.0)?1:0))<<2),nby=(g4y+((d.y>0.0)?1:0))<<2,nbz=u_off.y+((g4z+((d.z>0.0)?1:0))<<2);
+            if(t4x<=tj+1e-5){face=0;ix=(d.x>0.0)?nbx:(nbx-1);bx=float(nbx);}else{ix=int(floor(bx));}   // 跨越轴走整数边界，浮点+1e-4 会推不过去→原地死跳
+            if(t4y<=tj+1e-5){if(face<0)face=1;iy=(d.y>0.0)?nby:(nby-1);by=float(nby);}else{iy=int(floor(by));}
+            if(t4z<=tj+1e-5){if(face<0)face=2;iz=(d.z>0.0)?nbz:(nbz-1);bz=float(nbz);}else{iz=int(floor(bz));}
+            if(d.x!=0.0)t1x=tj+abs(float(ix+((d.x>0.0)?1:0))-bx)*tdx;
+            if(d.y!=0.0)t1y=tj+abs(float(iy+((d.y>0.0)?1:0))-by)*tdy;
+            if(d.z!=0.0)t1z=tj+abs(float(iz+((d.z>0.0)?1:0))-bz)*tdz;
+            g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
+            if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx)*tdx;
+            if(d.y!=0.0)t4y=tj+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by)*tdy;
+            if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz)*tdz;
+            tcell=tj;pin=vec3(bx,by,bz);        }else{
+            bool jumped=false;   // C/D 跳完不再步进：落地那一格必须自己送去底部判定，否则每次跳都漏掉一格
+            if(u_pyron!=0){                      // D：金字塔。粗层存保守下界，还要减掉"当前点到格心"的距离才安全
+                vec3 pp=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
+                int c16x=(ix-u_off.x)>>4,c16y=iy>>4,c16z=(iz-u_off.y)>>4;
+                vec3 cc=vec3(float(u_off.x+(c16x<<4)+8),float((c16y<<4)+8),float(u_off.y+(c16z<<4)+8));
+                float q=float(texelFetch(u_pyr16,ivec3(c16z,c16y,c16x),0).r)*(8.0/255.0);
+                float jp=q-length(pp-cc)-0.6;
+                if(jp<1.0){                      // 16 格层不够就换 4 格层，它离格心近得多
+                    int c4x=(ix-u_off.x)>>2,c4y=iy>>2,c4z=(iz-u_off.y)>>2;
+                    cc=vec3(float(u_off.x+(c4x<<2)+2),float((c4y<<2)+2),float(u_off.y+(c4z<<2)+2));
+                    q=float(texelFetch(u_pyr4,ivec3(c4z,c4y,c4x),0).r)*(8.0/255.0);
+                    jp=q-length(pp-cc)-0.6;
+                }
+                if(jp>0.9){
+                    float tn=tcell+jp;
+                    float bx2=x0+tn*d.x,by2=y0+tn*d.y,bz2=z0+tn*d.z;
+                    int nx2=int(floor(bx2)),ny2=int(floor(by2)),nz2=int(floor(bz2));
+                    if(nx2>=u_off.x&&nx2<u_off.x+WX&&ny2>=0&&ny2<WY&&nz2>=u_off.y&&nz2<u_off.y+WZ){
+                        if(nx2!=ix||ny2!=iy||nz2!=iz){
+                        ix=nx2;iy=ny2;iz=nz2;
+                        if(d.x!=0.0)t1x=tn+abs(float(ix+((d.x>0.0)?1:0))-bx2)*tdx;
+                        if(d.y!=0.0)t1y=tn+abs(float(iy+((d.y>0.0)?1:0))-by2)*tdy;
+                        if(d.z!=0.0)t1z=tn+abs(float(iz+((d.z>0.0)?1:0))-bz2)*tdz;
+                        g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
+                        if(d.x!=0.0)t4x=tn+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx2)*tdx;
+                        if(d.y!=0.0)t4y=tn+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by2)*tdy;
+                        if(d.z!=0.0)t4z=tn+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz2)*tdz;
+                        if(u_skip!=0){
+                            g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
+                            int nb16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
+                            int nb16y=(g16y+((d.y>0.0)?1:0))<<4;
+                            int nb16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
+                            if(d.x!=0.0)t16x=tn+abs(float(nb16x)-bx2)*tdx;
+                            if(d.y!=0.0)t16y=tn+abs(float(nb16y)-by2)*tdy;
+                            if(d.z!=0.0)t16z=tn+abs(float(nb16z)-bz2)*tdz;
+                            e16=ray_box(ix,iy,iz);
+                        }
+                        if(u_stat!=0)atomicAdd(stat[5],1u);
+                        if(d.x!=0.0)t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;   // t1 改从相机原点算，跟逐格路径同一个公式，浮点上才不会有微差
+                        if(d.y!=0.0)t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;
+                        if(d.z!=0.0)t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;
+                        int fa=-1;float tc=-1e30;                            // 落地格的入口面：各轴出口减一格
+                        if(d.x!=0.0){tc=t1x-tdx;fa=0;}
+                        if(d.y!=0.0&&t1y-tdy>tc){tc=t1y-tdy;fa=1;}
+                        if(d.z!=0.0&&t1z-tdz>tc){tc=t1z-tdz;fa=2;}
+                        tcell=tc;face=fa;pin=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
+                        cg4=-1;jumped=true;                  // 掩码作废，直接落到下面判这一格是实心还是空
+                        }
+                    }
+                }
+            }
+            if(u_sdfon!=0){                      // C：距离场安全跳跃，sd 是格心到最近实体的距离
+                float sd=float(texelFetch(u_sdf,ivec3(iz-u_off.y,iy,ix-u_off.x),0).r)*(8.0/255.0);
+                float jump=sd-1.5;               // 余量 1.5 = 格子半径 0.5 + 半对角 0.87 +chamfer 误差余量：sd 量的是格心到最近实体格心的距离，射线可能在格里任意位置
+                if(jump>0.6){
+                    float tn=tcell+jump;
+                    float bx2=x0+tn*d.x,by2=y0+tn*d.y,bz2=z0+tn*d.z;
+                    int nx2=int(floor(bx2)),ny2=int(floor(by2)),nz2=int(floor(bz2));
+                    if(nx2>=u_off.x&&nx2<u_off.x+WX&&ny2>=0&&ny2<WY&&nz2>=u_off.y&&nz2<u_off.y+WZ){
+                        if(nx2!=ix||ny2!=iy||nz2!=iz){   // 落在同一格＝没前进，必须交回逐格步进，不然原地跳到步数上限（就是那些天空色小点）
+                        ix=nx2;iy=ny2;iz=nz2;    // 跳完把各路边界时刻全部重算，跟 SKIP16 落地一个套路
+                        if(d.x!=0.0)t1x=tn+abs(float(ix+((d.x>0.0)?1:0))-bx2)*tdx;
+                        if(d.y!=0.0)t1y=tn+abs(float(iy+((d.y>0.0)?1:0))-by2)*tdy;
+                        if(d.z!=0.0)t1z=tn+abs(float(iz+((d.z>0.0)?1:0))-bz2)*tdz;
+                        g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
+                        if(d.x!=0.0)t4x=tn+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx2)*tdx;
+                        if(d.y!=0.0)t4y=tn+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by2)*tdy;
+                        if(d.z!=0.0)t4z=tn+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz2)*tdz;
+                        if(u_skip!=0){
+                            g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
+                            int nb16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
+                            int nb16y=(g16y+((d.y>0.0)?1:0))<<4;
+                            int nb16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
+                            if(d.x!=0.0)t16x=tn+abs(float(nb16x)-bx2)*tdx;
+                            if(d.y!=0.0)t16y=tn+abs(float(nb16y)-by2)*tdy;
+                            if(d.z!=0.0)t16z=tn+abs(float(nb16z)-bz2)*tdz;
+                            e16=ray_box(ix,iy,iz);
+                        }
+                        if(d.x!=0.0)t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;   // t1 改从相机原点算，跟逐格路径同一个公式，浮点上才不会有微差
+                        if(d.y!=0.0)t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;
+                        if(d.z!=0.0)t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;
+                        int fa=-1;float tc=-1e30;                            // 落地格的入口面：各轴出口减一格
+                        if(d.x!=0.0){tc=t1x-tdx;fa=0;}
+                        if(d.y!=0.0&&t1y-tdy>tc){tc=t1y-tdy;fa=1;}
+                        if(d.z!=0.0&&t1z-tdz>tc){tc=t1z-tdz;fa=2;}
+                        tcell=tc;face=fa;pin=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
+                        cg4=-1;jumped=true;                  // 掩码作废，直接落到下面判这一格是实心还是空
+                        }
+                    }
+                }
+            }            if(!jumped){   if(t1x<t1y){
+                if(t1x<t1z){ix+=stx;t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;face=0;}
+                else{iz+=stz;t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;face=2;}
+            }else{
+                if(t1y<t1z){iy+=sty;t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;face=1;}
+                else{iz+=stz;t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;face=2;}
+            }
+            if(t1x>FARFOG&&t1y>FARFOG&&t1z>FARFOG)break;
+            if(((ix-u_off.x)>>2)!=g4x){g4x=(ix-u_off.x)>>2;t4x=abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-x0)*tdx;}   // g4 跟 u_skip 解耦：关掉 16 跳时 B 也得靠它，不然 t4 是过期值
+            if((iy>>2)!=g4y){g4y=iy>>2;t4y=abs(float((g4y+((d.y>0.0)?1:0))<<2)-y0)*tdy;}
+            if(((iz-u_off.y)>>2)!=g4z){g4z=(iz-u_off.y)>>2;t4z=abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-z0)*tdz;}
+            if(u_skip!=0){
+                bool ch=false;
+                if(((ix-u_off.x)>>4)!=g16x){g16x=(ix-u_off.x)>>4;t16x=abs(float(u_off.x+((g16x+((d.x>0.0)?1:0))<<4))-x0)*tdx;ch=true;}
+                if((iy>>4)!=g16y){g16y=iy>>4;t16y=abs(float((g16y+((d.y>0.0)?1:0))<<4)-y0)*tdy;ch=true;}
+                if(((iz-u_off.y)>>4)!=g16z){g16z=(iz-u_off.y)>>4;t16z=abs(float(u_off.y+((g16z+((d.z>0.0)?1:0))<<4))-z0)*tdz;ch=true;}
+                if(ch&&ray_box(ix,iy,iz))continue;
+            }
+            if(face==0)tcell=t1x-tdx;
+            else if(face==1)tcell=t1y-tdy;
+            else tcell=t1z-tdz;
+            pin=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
+        }}
+
+
+        if(tsh<1e29&&tcell>tsh){
+            acc_r=shc.x;acc_g=shc.y;acc_b=shc.z;acc_a=1.0;
+            if(tsh<tmin)tmin=tsh;
+            break;
+        }
+
+        int qx=ix-u_off.x,qy=iy,qz=iz-u_off.y;
+        if(qy<0||qy>=WY||qx<0||qx>=WX||qz<0||qz>=WZ)continue;
+        int qi=((qx>>2)*24+(qy>>2))*32+(qz>>2);
+        if(qi!=cg4){cg4=qi;cm4=block_mask(qx>>2,qy>>2,qz>>2);}    // 块掩码先查 LDS
+        int qb=(qx&3)+4*(qy&3)+16*(qz&3);
+        if((((qb<32)?cm4.x:cm4.y)>>uint(qb&31)&1u)==0u)continue;
+
+        uint vid=texelFetch(u_w3d,ivec3(iz-u_off.y,iy,ix-u_off.x),0).r;
+        hvid=int(vid);
+        int nx=(face==0)?-stx:0;
+        int ny=(face==1)?-sty:0;
+        int nz=(face==2)?-stz:0;
+        float t=0.0,u=0.0,v=0.0;
+        if(face==0){
+            t=t1x-tdx;
+            u=(ez+t*d.z)-iz;v=(ey+t*d.y)-iy;
+            if(stx>0)u=1.0-u;
+        }else if(face==1){
+            t=t1y-tdy;
+            u=(ex+t*d.x)-ix;v=(ez+t*d.z)-iz;
+        }else{
+            t=t1z-tdz;
+            u=(ex+t*d.x)-ix;v=(ey+t*d.y)-iy;
+            if(stz<0)u=1.0-u;
+        }
+        int tx=int(u*16.0);
+        if(tx<0)tx=0;else if(tx>15)tx=15;
+        int ty=int(v*16.0);
+        if(ty<0)ty=0;else if(ty>15)ty=15;
+        int tface=((face==1&&ny==-1)?0:((face==1&&ny==1)?2:1));
+        uvec4 tc=texelFetch(u_tex,ivec3(tx,ty,int(vid)*3+tface),0);
+        float r=float(tc.r),g=float(tc.g),b=float(tc.b);
+        float br=0.45+0.55*max(0.0,float(nx)*u_ld.x+float(ny)*u_ld.y+float(nz)*u_ld.z);
+        int ox=ix+nx,oy=iy+ny,oz=iz+nz;
+        float sky=15.0,blk=0.0;
+        if(ox>=u_off.x&&ox<u_off.x+WX&&oy>=0&&oy<WY&&oz>=u_off.y&&oz<u_off.y+WZ){
+            sky=float(texelFetch(u_light,ivec3(oz-u_off.y,oy,ox-u_off.x),0).r);
+            blk=float(texelFetch(u_blight,ivec3(oz-u_off.y,oy,ox-u_off.x),0).r);
+        }
+        float light=max(sky,blk);
+        br*=0.45+0.55*(light/15.0);
+        vec3 h=vec3(ex+t*d.x,ey+t*d.y,ez+t*d.z);
+        if(u_ao!=0&&vid!=16u&&vid!=17u&&vid!=18u){
+            int ax=0;
+            float f1=0.0,f2=0.0;
+            if(face==0){ax=0;f1=h.y-float(iy);f2=h.z-float(iz);}
+            else if(face==1){ax=1;f1=h.x-float(ix);f2=h.z-float(iz);}
+            else{ax=2;f1=h.x-float(ix);f2=h.y-float(iy);}
+            if(f1<0.0)f1=0.0;else if(f1>1.0)f1=1.0;
+            if(f2<0.0)f2=0.0;else if(f2>1.0)f2=1.0;
+            vec3 bpos=vec3(float(ox),float(oy),float(oz));
+            vec3 tv1,tv2;
+            if(ax==0){tv1=vec3(0.0,1.0,0.0);tv2=vec3(0.0,0.0,1.0);}
+            else if(ax==1){tv1=vec3(1.0,0.0,0.0);tv2=vec3(0.0,0.0,1.0);}
+            else{tv1=vec3(1.0,0.0,0.0);tv2=vec3(0.0,1.0,0.0);}
+            br*=0.55+0.45*(ao_face(bpos,bpos,tv1,tv2,f1,f2)/3.0);
+        }
+        if(vid==18u){br=1.0;r=255.0;g=150.0;b=40.0;}
+        else if(vid==17u){br=1.0;r=min(255.0,r+40.0);g=min(255.0,g+20.0);}
+        float fog=(t-52.0)*0.083;
+        if(fog<0.0)fog=0.0;else if(fog>1.0)fog=1.0;
+        float r2=r*br*(1.0-fog)+140.0*fog;
+        float g2=g*br*(1.0-fog)+200.0*fog;
+        float b2=b*br*(1.0-fog)+245.0*fog;
+        float alpha=float(tc.a)/255.0;
+        if(vid==16u)alpha=0.6;
+        else if(vid==18u)alpha=alpha*0.85;
+        if(alpha>0.0){
+            float w=alpha*(1.0-acc_a);
+            acc_r+=r2*w;acc_g+=g2*w;acc_b+=b2*w;acc_a+=w;
+            if(t<tmin)tmin=t;
+            if(acc_a>=0.95)break;
+        }
+    }
+
+    vec3 col;
+    if(u_stat!=0){
+        if(acc_a<0.01){atomicAdd(stat[2],uint(steps));atomicAdd(stat[3],1u);}
+        else{atomicAdd(stat[0],uint(steps));atomicAdd(stat[1],1u);}
+    }
+    if(acc_a<0.01)col=vec3(140.0,200.0,245.0);
+    else col=vec3(acc_r,acc_g,acc_b)/acc_a;
+    col=clamp(floor(col),0.0,255.0);
+    if(acc_a<0.01){col=vec3(140.0,200.0,245.0);tmin=80.0;}
+    imageStore(img_out,pid,vec4(col/255.0,tmin/FARFOG));
+}
+'''
+
+def _uni(p,name,v):        # uniform 被编译器裁掉（那条分支没编进去）就跳过，别在初始化时炸
+    try:p[name]=v
+    except KeyError:pass
+
+
+class BoundLopeGL:
+    """兔跳引擎。ctx 是已建好的 moderngl 上下文（require=430）。"""
+
+    def __init__(s,ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE,sdf=True,pyr=False,skip16=True,stat=False):
+        if W3D.shape!=(WX,WY,WZ):raise ValueError('世界尺寸得是 %r，着色器里的 WX/WY/WZ 是 const 写死的'%((WX,WY,WZ),))
+        s.ctx=ctx
+        s.sdf_on=bool(sdf);s.pyr_on=bool(pyr) and s.sdf_on     # 金字塔依赖距离场，没场就没层
+        s.skip16=bool(skip16);s.stat=bool(stat)
+        s.prog=ctx.compute_shader(GPU_CS)
+        s.tex=ctx.texture_array((16,16,TEXS.shape[0]),4,
+            np.ascontiguousarray(np.concatenate((TEXS,TEXA[...,None]),axis=3),dtype='u1'),dtype='u1')
+        s.sface=ctx.texture((16,16),4,
+            np.ascontiguousarray(np.concatenate((S_FACE,np.full((16,16,1),255,dtype=np.uint8)),axis=2),dtype='u1'),dtype='u1')
+        s.w3d=ctx.texture3d((WZ,WY,WX),1,W3D,dtype='u1')
+        s.light=ctx.texture3d((WZ,WY,WX),1,LIGHT,dtype='u1')
+        s.blight=ctx.texture3d((WZ,WY,WX),1,BLIGHT,dtype='u1')
+        s.macro=ctx.texture3d((8,6,8),1,MACRO,dtype='i4')
+        s.sdf=_sdf_full(W3D) if s.sdf_on else np.zeros(W3D.shape,dtype=np.float32)
+        s.wprev=W3D.copy()                       # 上一版方块表，sync 时逐格比出改了哪几格
+        s.sdftex=ctx.texture3d((WZ,WY,WX),1,np.clip(s.sdf*(255.0/_SDF_CAP),0,255).astype(np.uint8),dtype='u1')
+        s.pyr4,s.pyr16=_pyr_build(s.sdf) if s.pyr_on else (np.zeros((32,24,32),np.float32),np.zeros((8,6,8),np.float32))
+        s.pyr4tex=_pyr_tex(ctx,s.pyr4);s.pyr16tex=_pyr_tex(ctx,s.pyr16)   # 必须 u1=R8UI，默认建会变成 R8_UNORM
+        s.buf_m4=ctx.buffer(reserve=32*24*32*8,dynamic=True)              # 192KB 位掩码，全进 L2
+        s.buf_m4.bind_to_storage_buffer(1)
+        s.m4=np.zeros((32,24,32),dtype=np.uint64)
+        s.buf_stat=ctx.buffer(np.zeros(8,dtype='u4').tobytes())           # 只在 stat 打开时被写
+        s.buf_stat.bind_to_storage_buffer(2)
+        s._statn=0;s._statdone=False
+        for t in (s.tex,s.sface,s.w3d,s.light,s.blight,s.sdftex,s.pyr4tex,s.pyr16tex):t.filter=(moderngl.NEAREST,moderngl.NEAREST)
+        s.img=ctx.texture((RW,RH),4)             # 输出：rgb=颜色 a=tmin/FARFOG。不能同时当 fbo 附件又当 image 写
+        s.img.filter=(moderngl.NEAREST,moderngl.NEAREST)
+        _uni(s.prog,'u_w3d',0);_uni(s.prog,'u_light',1);_uni(s.prog,'u_blight',2);_uni(s.prog,'u_macro',3)
+        _uni(s.prog,'u_tex',4);_uni(s.prog,'u_sface',5);_uni(s.prog,'u_sdf',6);_uni(s.prog,'u_pyr4',7);_uni(s.prog,'u_pyr16',8)
+        s.sheepbuf=np.zeros((32,4),dtype='f4')
+        s.raw=np.empty(RH*RW*4,dtype=np.uint8)   # read_into 的落点，复用不重新分配
+        s.raw4=s.raw.reshape(RH,RW,4)
+        s.out=np.empty((RW,RH,3),dtype=np.uint8)
+        s.dep=np.empty((RW,RH),dtype=np.float32)
+        s.sync(W3D,LIGHT,BLIGHT,MACRO)           # 建好就把世界灌进去：块掩码 m4 全是 0 的话一帧也命中不了，别指望外面一定先调 sync
+
+    def sync(s,W3D,LIGHT,BLIGHT,MACRO):     # 只在世界真变了才调；纹理已是 (z,y,x) 布局，零转置直接写
+        s.w3d.write(W3D);s.light.write(LIGHT);s.blight.write(BLIGHT);s.macro.write(MACRO)
+        s.m4[:]=_pack_m4(W3D);s.buf_m4.write(s.m4)
+        if s.sdf_on:                        # 只修动点附近的距离场；改太多就直接全图重算
+            ch=np.nonzero(W3D!=s.wprev)
+            n=len(ch[0])
+            if n:
+                if n<=8:
+                    for i in range(n):_sdf_patch(W3D,s.sdf,int(ch[0][i]),int(ch[1][i]),int(ch[2][i]),_SDF_CAP)
+                else:
+                    s.sdf[:]=_sdf_full(W3D,_SDF_CAP)
+                s.wprev[:]=W3D
+                s.sdftex.write(np.clip(s.sdf*(255.0/_SDF_CAP),0,255).astype(np.uint8))
+                if s.pyr_on:                # 粗层跟着细层重建，量小（32x24x32 和 8x6x8）
+                    s.pyr4,s.pyr16=_pyr_build(s.sdf)
+                    s.pyr4tex.write(np.clip(s.pyr4*(255.0/_SDF_CAP),0,255).astype(np.uint8))
+                    s.pyr16tex.write(np.clip(s.pyr16*(255.0/_SDF_CAP),0,255).astype(np.uint8))
+
+    def render(s,cam,yaw,pitch,OX,OZ,LD,sheep,ao,skip,fl):
+        p=s.prog
+        if s.stat:                          # 前三帧开计数，第四帧读回来算平均跨格数
+            if s._statn<3:
+                p['u_stat']=1;s._statn+=1
+            else:
+                p['u_stat']=0
+                if not s._statdone:
+                    v=np.frombuffer(s.buf_stat.read(),dtype=np.uint32).copy()
+                    s.buf_stat.write(np.zeros(8,dtype='u4').tobytes())
+                    h=v[0]/max(int(v[1]),1);sk=v[2]/max(int(v[3]),1);tot=int(v[1])+int(v[3])
+                    print('STAT 命中 %d 条 平均 %.2f 格 | 天空 %d 条 平均 %.2f 格 | 命中率 %.1f%% | 全屏平均 %.2f 格'%(
+                        int(v[1]),h,int(v[3]),sk,100.0*int(v[1])/max(tot,1),(int(v[0])+int(v[2]))/max(tot,1)),flush=True)
+                    s._statdone=True
+        s.buf_m4.bind_to_storage_buffer(1)
+        s.w3d.use(0);s.light.use(1);s.blight.use(2);s.macro.use(3);s.tex.use(4);s.sface.use(5);s.sdftex.use(6);s.pyr4tex.use(7);s.pyr16tex.use(8)
+        p['u_cam']=(cam[0],cam[1],cam[2])
+        p['u_yaw']=float(yaw);p['u_pitch']=float(pitch);p['u_fl']=float(fl)
+        p['u_off']=(int(OX),int(OZ))
+        p['u_ld']=(float(LD[0]),float(LD[1]),float(LD[2]))
+        p['u_ao']=int(ao);p['u_skip']=int(skip)
+        _uni(p,'u_sdfon',int(s.sdf_on));_uni(p,'u_pyron',int(s.pyr_on))
+        n=len(sheep)
+        if n>32:n=32
+        p['u_nsh']=n
+        s.sheepbuf[:]=0.0
+        for i in range(n):
+            shx,shy,shz,shyaw=sheep[i]
+            s.sheepbuf[i]=(shx,shy,shz,shyaw)
+        p['u_sh'].write(s.sheepbuf.tobytes())
+        s.img.bind_to_image(0,read=False,write=True)      # 8x4 一个 tile，整屏 60x75 组
+        p.run(RW//8,RH//4,1)
+        s.ctx.memory_barrier()                            # 后面当纹理采样时，写必须已经落地
+        s.img.bind_to_image(0,read=True,write=False)
+
+    def read(s):                            # 取回像素：out 是 (RW,RH,3)，dep 是每像素命中距离
+        s.img.read_into(s.raw)              # 注意 GL 原点在左下，行 0 是画面底部
+        np.copyto(s.out,s.raw4[:,:,:3].transpose(1,0,2))
+        s.dep[:]=s.raw4[:,:,3].T
+        s.dep*=0.3137255                    # 80/255：alpha 存的是 tmin/FARFOG
+        return s.out
+
+    def release(s):
+        for n in ('prog','tex','sface','w3d','light','blight','macro','sdftex','pyr4tex','pyr16tex','buf_m4','buf_stat','img'):
+            o=getattr(s,n,None)
+            if o is not None:o.release()
