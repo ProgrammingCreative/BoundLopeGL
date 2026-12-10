@@ -1,0 +1,27 @@
+{
+ "blocks": [
+  {
+   "id": 1,
+   "name": "stone",
+   "tex": "tex/stone.png"
+  },
+  {
+   "id": 2,
+   "name": "dirt",
+   "tex": "tex/dirt.png"
+  },
+  {
+   "id": 3,
+   "name": "grass",
+   "top": "tex/grass_top.png",
+   "side": "tex/grass_side.png",
+   "bottom": "tex/dirt.png"
+  },
+  {
+   "id": 4,
+   "name": "torch",
+   "tex": "tex/torch.png",
+   "light": 14
+  }
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "world": {
+  "gen": "hills",
+  "base": 10,
+  "amp": 5,
+  "solid": 2,
+  "surface": 3,
+  "seed": 7
+ },
+ "camera": {
+  "pos": [
+   64,
+   26,
+   14
+  ],
+  "yaw": 0.0,
+  "pitch": 0.42
+ },
+ "sun": {
+  "dir": [
+   0.4,
+   -0.8,
+   0.3
+  ]
+ },
+ "render": {
+  "fov": 72,
+  "ao": true,
+  "skip16": true,
+  "sdf": true,
+  "pyr": false
+ }
+}
