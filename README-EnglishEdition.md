@@ -21,6 +21,7 @@ Features
 - Alpha-blended faces accumulate front to back and terminate early once opacity reaches 0.95
 - Output is one RGBA8 texture: RGB is color, A is hit distance / FARFOG, so fog depth comes free
 - Up to 32 dynamic SDF boxes with orientation and a face texture, intersected by the same ray
+- Scenes are data, not code: a scene folder (json + PNG) is enough, no Python edits
 
 
 Layout
@@ -38,6 +39,16 @@ _pyr_build     build the 4-cell and 16-cell levels
 _pyr_tex       field -> R8UI textures (integer format only; R8_UNORM gets filtered and is ruined)
 BoundLopeGL   the renderer class: sync world / render one frame / read pixels back / release
 
+Data layer (scenes, below the engine; the engine itself never reads a file)
+
+build_macro(W3D)                 voxel array -> 16^3 brick occupancy, so nobody computes it by hand
+load_atlas(base, blocks=None)    blocks.json + PNG -> TEXS, TEXA, S_FACE, emissive ids, names
+build_light(W3D, emissive=None)  sky light and block light, 0..15 each
+load_world(spec, base=".")       .npy / PNG heightmap / procedural generator -> W3D
+load_scene(path)                 scene folder -> bundle with arrays, camera, sun, flags
+make_engine(ctx, bundle)         bundle -> a ready renderer (also forces C-contiguous arrays)
+demo_scene()                     the same bundle, built with no files at all
+
 
 Requirements
 ------------
@@ -48,12 +59,28 @@ Requirements
 
 Quick start
 -----------
-    import moderngl, numpy as np
-    from BoundLopeGL import BoundLopeGL     # the module name must be importable: no dashes
+Two ways in: load a scene folder, or hand the engine raw arrays.
+
+From a scene folder (no Python edits):
+
+    import moderngl
+    from BoundLopeGL import load_scene, make_engine
 
     ctx = moderngl.create_standalone_context(require=430)
-    eng = BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
+    b   = load_scene(r"scenes\demo")
+    eng = make_engine(ctx, b)
 
+    c, r = b["camera"], b["render"]
+    eng.render(c["pos"], c["yaw"], c["pitch"], 0, 0, b["sun"], [], r["ao"], r["skip16"], r["fl"])
+
+    rgb = eng.read()      # (480, 300, 3) uint8, row 0 is the bottom of the image
+    dep = eng.dep         # (480, 300) float32, per-pixel hit distance
+
+From raw arrays -- this is what load_scene builds for you:
+
+    from BoundLopeGL import BoundLopeGL     # the module name must be importable: no dashes
+
+    eng = BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
     eng.render(cam=(64.0, 30.0, 64.0), yaw=0.0, pitch=1.2,
                OX=0, OZ=0, LD=(0.4, -0.8, 0.3),
                sheep=[], ao=True, skip=True, fl=330.0)
@@ -115,8 +142,71 @@ as (z, y, x) internally).
     S_FACE   uint8  (16, 16, 3)      one face texture; its center pixel colors the head of a
                                      dynamic box
 
-Each block occupies three consecutive layers of the atlas: layer = id * 3 + face, where
-face 0 = top, 1 = side, 2 = bottom. So TEXS needs at least (max block id + 1) * 3 layers.
+Each block occupies three consecutive layers of the atlas: layer = id * 3 + face, with the order
+the shader actually samples -- 0 = bottom, 1 = side, 2 = top. Up-facing surfaces sample layer 2
+(tface == 2 in the shader), so putting the top texture on layer 0 shows the bottom texture on
+every floor. TEXS needs at least (max block id + 1) * 3 layers.
+
+
+Scenes (data, not code)
+-----------------------
+A scene is a folder. None of it needs Python:
+
+    scenes/demo/
+      scene.json     world source, camera, sun, switches
+      blocks.json    block table: id, name, textures, colour, light
+      tex/*.png      textures, any size, resized to 16x16 with nearest-neighbour
+      world.npy      optional: the world itself (a PNG heightmap or a generator also works)
+
+scene.json:
+
+    {"world":  {"gen": "hills", "base": 10, "amp": 5, "solid": 2, "surface": 3, "seed": 7},
+     "camera": {"pos": [64, 26, 14], "yaw": 0.0, "pitch": 0.42},
+     "sun":    {"dir": [0.4, -0.8, 0.3]},
+     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false}}
+
+world takes one of three forms:
+
+    {"source": "world.npy"}                            uint8 (128, 96, 128), indexed [x, y, z]
+    {"source": "height.png", "maxh": 20, "surface": 3} greyscale height; row is z, column is x;
+                                                       grey 0..255 maps to height 0..maxh, and the
+                                                       topmost cell of each column becomes surface
+    {"gen": "flat" | "hills" | "caves", ...}           flat: top; hills: base, amp, seed;
+                                                       caves: hills with carved tunnels (threshold)
+
+light is either {"source": "light.npy"} -- an (X, Y, Z, 2) array of sky and block light -- or
+absent, in which case it is built for you: sky light 15 down any unobstructed column, then
+sideways decay; block light spreads out from every block whose entry carries "light".
+
+blocks.json:
+
+    {"blocks": [
+      {"id": 1, "name": "stone", "tex": "tex/stone.png"},
+      {"id": 3, "name": "grass", "top": "tex/grass_top.png",
+                                 "side": "tex/grass_side.png", "bottom": "tex/dirt.png"},
+      {"id": 4, "name": "torch", "color": [255, 214, 120], "light": 14}]}
+
+    tex                  a single texture for all three faces
+    top / side / bottom  per-face textures; a missing one falls back to tex, then to color
+    color                [r, g, b], used when no texture is given
+    light                0..15 block-light emission
+
+Missing files are not fatal: no texture means a palette colour, so the scene still renders.
+
+Size has to match the shader consts. When it doesn't, load_world raises with the shape it got and
+the exact two places to change (WX/WY/WZ here, const int RW,RH,WX,WY,WZ in the shader). There is
+no silent cropping or padding.
+
+
+Loader API
+----------
+    build_macro(W3D)                 -> MACRO, 16^3 occupancy; never build this by hand
+    load_atlas(base, blocks=None)    -> TEXS, TEXA, S_FACE, emissive ids, name map
+    build_light(W3D, emissive=None)  -> LIGHT, BLIGHT
+    load_world(spec, base=".")       -> W3D
+    load_scene(path)                 -> bundle: arrays + camera + sun + render flags (fl included)
+    make_engine(ctx, bundle)         -> a ready BoundLopeGL
+    demo_scene()                     -> the same bundle, generated in memory, no files needed
 
 
 Invariants (read this before touching the shader)
