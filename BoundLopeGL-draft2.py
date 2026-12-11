@@ -32,6 +32,7 @@
 所以着色器只用「格坐标 + 边长」就能反推原点（i - i%K），GPU 上不另存原点表；贴图和 AO 都按整块面算。
 
 【怎么用】
+    python BoundLopeGL.py scenes/demo                             # 直接开窗口跑，要 pygame-ce
     eng=BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE)   # ctx 要 require=430
     eng.sync(W3D,LIGHT,BLIGHT,MACRO)                              # 只在世界真变了才调
     eng.render((cx,cy,cz),yaw,pitch,OX,OZ,LD,sheep,AO_ON,SKIP16,FL)
@@ -963,3 +964,62 @@ def demo_scene():
     b['W3D'][64,h+1,64]=4
     b['LIGHT'],b['BLIGHT']=build_light(b['W3D'],{4:14})
     return b
+
+
+# ================= 本地运行入口：这是给人跑的程序，不是拿去 import 的模块 =================
+def main(argv=None):
+    """python BoundLopeGL.py [场景目录] [宽 高] [--frames N]
+
+    WASD 平移、空格/Shift 升降、方向键转头、Esc 退出，标题栏实时显示帧率。
+    不给场景就是 scenes/demo；不给尺寸就是 960x600（引擎内部固定 480x300，窗口只做放大）。
+    --frames N 是自动化验证用的：跑 N 帧就退出。"""
+    import sys
+    a=list(sys.argv[1:] if argv is None else argv)
+    frames=None;rest=[];i=0
+    while i<len(a):
+        if a[i]=='--frames':frames=int(a[i+1]);i+=2
+        else:rest.append(a[i]);i+=1
+    path=rest[0] if rest else os.path.join('scenes','demo')
+    W=int(rest[1]) if len(rest)>1 else 960
+    H=int(rest[2]) if len(rest)>2 else 600
+    try:import pygame
+    except Exception:raise SystemExit('开窗口要 pygame-ce：pip install pygame-ce')
+    if moderngl is None:raise SystemExit('要 moderngl 5.x：pip install moderngl')
+    ctx=moderngl.create_standalone_context(require=430)
+    b=load_scene(path);eng=make_engine(ctx,b)
+    c,r=b['camera'],b['render']
+    cam=[float(v) for v in c['pos']];yaw=float(c['yaw']);pitch=float(c['pitch'])
+    pygame.init()
+    sur=pygame.display.set_mode((W,H));pygame.display.set_caption('BoundLopeGL')
+    clk=pygame.time.Clock();fps=0.0;n=0
+    while True:
+        dt=max(clk.tick(0)/1000.0,1e-4)
+        for e in pygame.event.get():
+            if e.type==pygame.QUIT:return
+            if e.type==pygame.KEYDOWN and e.key in (pygame.K_ESCAPE,pygame.K_q):return
+        k=pygame.key.get_pressed()
+        sp=14.0*dt
+        fx,fz=math.sin(yaw),math.cos(yaw)          # 水平前进方向；右方向是 (fz,-fx)
+        if k[pygame.K_w]:cam[0]+=fx*sp;cam[2]+=fz*sp
+        if k[pygame.K_s]:cam[0]-=fx*sp;cam[2]-=fz*sp
+        if k[pygame.K_d]:cam[0]+=fz*sp;cam[2]-=fx*sp
+        if k[pygame.K_a]:cam[0]-=fz*sp;cam[2]+=fx*sp
+        if k[pygame.K_SPACE]:cam[1]+=sp
+        if k[pygame.K_LSHIFT] or k[pygame.K_RSHIFT]:cam[1]-=sp
+        if cam[1]<1.0:cam[1]=1.0
+        elif cam[1]>WY-1.0:cam[1]=WY-1.0
+        if k[pygame.K_RIGHT]:yaw+=1.8*dt
+        if k[pygame.K_LEFT]:yaw-=1.8*dt
+        if k[pygame.K_UP]:pitch-=1.2*dt            # 注意 pitch 正方向是往下，所以上箭头是减
+        if k[pygame.K_DOWN]:pitch+=1.2*dt
+        eng.render(cam,yaw,pitch,0,0,b['sun'],[],r['ao'],r['skip16'],r['fl'])
+        s=pygame.surfarray.make_surface(np.ascontiguousarray(eng.read()[:,::-1,:]))   # GL 行 0 在底部，翻一下
+        if s.get_size()!=(W,H):s=pygame.transform.scale(s,(W,H))
+        sur.blit(s,(0,0));pygame.display.flip()
+        fps=fps*0.9+0.1/dt;n+=1
+        pygame.display.set_caption('BoundLopeGL  %.0f fps  %s'%(fps,path))
+        if frames is not None and n>=frames:return
+
+
+if __name__=='__main__':
+    main()
