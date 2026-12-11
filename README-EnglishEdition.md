@@ -22,6 +22,8 @@ Features
 - Output is one RGBA8 texture: RGB is color, A is hit distance / FARFOG, so fog depth comes free
 - Up to 32 dynamic SDF boxes with orientation and a face texture, intersected by the same ray
 - Scenes are data, not code: a scene folder (json + PNG) is enough, no Python edits
+- Custom block sizes: a cell can belong to a larger block (integer multiple, aligned to that
+  multiple) and the texture is stretched over the whole block face instead of repeating per cell
 
 
 Layout
@@ -43,44 +45,77 @@ Data layer (scenes, below the engine; the engine itself never reads a file)
 
 build_macro(W3D)                 voxel array -> 16^3 brick occupancy, so nobody computes it by hand
 load_atlas(base, blocks=None)    blocks.json + PNG -> TEXS, TEXA, S_FACE, emissive ids, names
+load_sizes(base, blocks=None)    blocks.json "size" fields -> {block id: edge length}
+build_bsize(W3D, sizes=None)     {id: edge} -> one edge-length byte per cell (see Block sizes)
 build_light(W3D, emissive=None)  sky light and block light, 0..15 each
 load_world(spec, base=".")       .npy / PNG heightmap / procedural generator -> W3D
 load_scene(path)                 scene folder -> bundle with arrays, camera, sun, flags
 make_engine(ctx, bundle)         bundle -> a ready renderer (also forces C-contiguous arrays)
 demo_scene()                     the same bundle, built with no files at all
 
+Runner (what sits behind `python BoundLopeGL.py`)
+
+main(argv=None)                  scene folder, window size, keyboard camera, one render per frame
+
 
 Requirements
 ------------
-- OpenGL 4.3 or newer (compute shaders plus image load/store)
-- Python 3.10+, moderngl 5.x, numpy
-- numba is optional: without it the distance field falls back to plain Python and is much slower
+- A GPU with OpenGL 4.3 or newer (compute shaders plus image load/store). Development machine is
+  an Intel Arc 140T; AMD, NVIDIA and Intel all work.
+- Python 3.10 or newer
+- Packages: moderngl 5.x, numpy, numba, pillow, pygame-ce
+
+pygame-ce is only for the window. The engine itself never draws to one -- it renders into a
+texture -- but the bundled runner uses it, so a plain checkout needs it installed.
 
 
-Quick start
------------
-Two ways in: load a scene folder, or hand the engine raw arrays.
+Running it
+----------
+This is a repository you clone and run, not a package you install and import. There is nothing on
+PyPI, there is no importable BoundLopeGL module to depend on: the engine is one file, and running
+that file opens a window.
 
-From a scene folder (no Python edits):
+    git clone <repository url> BoundLopeGL
+    cd BoundLopeGL
+
+    python -m venv .venv
+    .venv\Scripts\activate            # Windows
+    source .venv/bin/activate         # macOS / Linux
+
+    pip install -r requirements.txt
+    python BoundLopeGL.py scenes/demo
+
+Controls, once the window is up:
+
+    W A S D        move along the ground
+    Space / Shift  up / down
+    arrow keys     look around
+    Esc            quit
+
+The title bar carries the live frame rate. Startup is slower than the frame rate suggests: the
+distance field is built on the CPU before the first frame -- seconds with numba, closer to a
+minute without it. After that every frame is GPU work.
+
+Any scene folder works, and the window size is optional:
+
+    python BoundLopeGL.py scenes/demo_big
+    python BoundLopeGL.py scenes/demo 1280 800
+
+The engine always renders at 480x300 and the window only scales that up, so a larger window costs
+nothing.
+
+
+The same frame, without the data layer
+--------------------------------------
+The data layer exists so that scenes are data rather than code. If you are working on the engine
+itself, skip it and hand the constructor arrays -- this is what the runner does inside:
 
     import moderngl
-    from BoundLopeGL import load_scene, make_engine
+    from BoundLopeGL import BoundLopeGL
 
     ctx = moderngl.create_standalone_context(require=430)
-    b   = load_scene(r"scenes\demo")
-    eng = make_engine(ctx, b)
-
-    c, r = b["camera"], b["render"]
-    eng.render(c["pos"], c["yaw"], c["pitch"], 0, 0, b["sun"], [], r["ao"], r["skip16"], r["fl"])
-
-    rgb = eng.read()      # (480, 300, 3) uint8, row 0 is the bottom of the image
-    dep = eng.dep         # (480, 300) float32, per-pixel hit distance
-
-From raw arrays -- this is what load_scene builds for you:
-
-    from BoundLopeGL import BoundLopeGL     # the module name must be importable: no dashes
-
     eng = BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
+
     eng.render(cam=(64.0, 30.0, 64.0), yaw=0.0, pitch=1.2,
                OX=0, OZ=0, LD=(0.4, -0.8, 0.3),
                sheep=[], ao=True, skip=True, fl=330.0)
@@ -88,25 +123,28 @@ From raw arrays -- this is what load_scene builds for you:
     rgb = eng.read()      # (480, 300, 3) uint8, row 0 is the bottom of the image
     dep = eng.dep         # (480, 300) float32, per-pixel hit distance
 
-After the world changes, call eng.sync(W3D, LIGHT, BLIGHT, MACRO) once: masks and the distance
-field are updated together (only windows around changed cells are rebuilt). The constructor
-already syncs, so the very first render has a picture.
+After the world changes, call eng.sync(W3D, LIGHT, BLIGHT, MACRO, BSIZE) once: masks and the
+distance field are updated together (only windows around changed cells are rebuilt). The
+constructor already syncs, so the very first render has a picture. Omit BSIZE and the block edges
+stay as they were.
 
 
 API
 ---
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
-            sdf=True, pyr=False, skip16=True, stat=False)
+            sdf=True, pyr=False, skip16=True, stat=False, BSIZE=None)
 
     ctx      an existing moderngl context, created with require=430
     sdf      branch C, distance-field hop, on by default
     pyr      branch D, pyramid hop, off by default (depends on sdf)
     skip16   branch A, 16^3 brick hop, on by default
     stat     enable the statistics counters (one atomic add per pixel, very slow, profiling only)
+    BSIZE    uint8 (128, 96, 128) edge length per cell, from build_bsize; None means "all 1"
 
-sync(W3D, LIGHT, BLIGHT, MACRO)
+sync(W3D, LIGHT, BLIGHT, MACRO, BSIZE=None)
     Call only when the world actually changed. Re-uploads the three voxel textures and rebuilds
     the 4^3 masks; the distance field is patched incrementally, or fully rebuilt if too much moved.
+    Pass BSIZE whenever the block sizes changed too, otherwise the old edges stay in place.
 
 render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
     cam      camera position in floating-point cell coordinates
@@ -141,11 +179,36 @@ as (z, y, x) internally).
     TEXA     uint8  (N, 16, 16)      matching alpha
     S_FACE   uint8  (16, 16, 3)      one face texture; its center pixel colors the head of a
                                      dynamic box
+    BSIZE    uint8  (128, 96, 128)   edge length of the block that cell belongs to, 1..32
 
 Each block occupies three consecutive layers of the atlas: layer = id * 3 + face, with the order
 the shader actually samples -- 0 = bottom, 1 = side, 2 = top. Up-facing surfaces sample layer 2
 (tface == 2 in the shader), so putting the top texture on layer 0 shows the bottom texture on
 every floor. TEXS needs at least (max block id + 1) * 3 layers.
+
+
+Block sizes
+-----------
+A block can be bigger than one cell. Sizes live in blocks.json ("size": K, default 1) and are
+resolved by build_bsize, which merges cells into K x K x K blocks under two rules:
+
+    - a region is merged only if all K^3 cells hold the same block id;
+    - block corners sit on multiples of K, so the shader derives the corner as i - i % K from
+      the cell index and the edge alone. That is why no origin table is needed on the GPU.
+
+Consequences worth knowing before you pick K:
+
+    - K has to divide the world in that axis to be used all the way to the edge. Leftover
+      strips stay at 1 instead of raising an error, so nothing is ever drawn wrong.
+    - a size-K block needs K cells of the same material. A one-cell-thick surface layer can
+      never be a 2x block, so a "grass on top, dirt below" terrain shows 1x grass and merged
+      dirt. If you want visible big blocks, make the surface itself thick and give that id
+      the size.
+    - the geometry does not change: the same cells are solid either way. Only the texture
+      scale changes -- one tile stretched over the whole block face instead of repeating per
+      cell. Ambient occlusion, lighting and depth stay per cell, exactly as with size 1: a
+      block-wide AO interpolation was tried and reverted, because a single occluded corner
+      smeared over a quarter of the face and read as a black patch.
 
 
 Scenes (data, not code)
@@ -190,6 +253,7 @@ blocks.json:
     top / side / bottom  per-face textures; a missing one falls back to tex, then to color
     color                [r, g, b], used when no texture is given
     light                0..15 block-light emission
+    size                 block edge length in cells, 1..32, default 1 (see Block sizes)
 
 Missing files are not fatal: no texture means a palette colour, so the scene still renders.
 
@@ -202,6 +266,8 @@ Loader API
 ----------
     build_macro(W3D)                 -> MACRO, 16^3 occupancy; never build this by hand
     load_atlas(base, blocks=None)    -> TEXS, TEXA, S_FACE, emissive ids, name map
+    load_sizes(base, blocks=None)    -> {block id: edge length}, only for ids with "size" > 1
+    build_bsize(W3D, sizes=None)     -> BSIZE, per-cell edge length (no sizes means all 1)
     build_light(W3D, emissive=None)  -> LIGHT, BLIGHT
     load_world(spec, base=".")       -> W3D
     load_scene(path)                 -> bundle: arrays + camera + sun + render flags (fl included)
@@ -289,4 +355,11 @@ A: That's the CPU-side frame loop. At 480x300 the cost of issuing a dispatch is 
 
 License
 -------
-GNU GPL Version
+GNU General Public License, version 3 (GPLv3).
+
+You may use, study, modify and redistribute this engine, including commercially, provided that
+whatever you distribute that contains it is also released under the GPL with its source
+available. Shipping it inside something closed-source needs a separate commercial license from
+the author.
+
+Copyright (C) 2026 ProgrammingCreative
