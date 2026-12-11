@@ -289,4 +289,4 @@ A: That's the CPU-side frame loop. At 480x300 the cost of issuing a dispatch is 
 
 License
 -------
-Personal project, no license attached.
+GNU GPL Version
