@@ -1,0 +1,7 @@
+# BoundLopeGL 运行环境 / runtime
+# pip install -r requirements.txt
+moderngl>=5.10
+numpy>=1.24
+numba>=0.58
+pillow>=9.0
+pygame-ce>=2.5
