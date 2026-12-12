@@ -98,13 +98,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-draft3.py scenes/demo       # if that is the file you have
-    python BoundLopeGL.py scenes/demo              # if you renamed it or got that build
+    python BoundLopeGL-release-v1.py scenes/demo    # that is the release file name
+    python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-draft3.py
+    BoundLopeGL-release-v1.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -122,8 +122,8 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-draft3.py scenes/demo_big
-    python BoundLopeGL-draft3.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.py scenes/demo_big
+    python BoundLopeGL-release-v1.py scenes/demo 1280 800
 
 The engine always renders at 480x300 and the window only scales that up, so a larger window costs
 nothing.
@@ -135,7 +135,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-draft3.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)

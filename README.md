@@ -89,13 +89,13 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-draft3.py scenes/demo     # 你下的是这个就跑这个
-    python BoundLopeGL.py scenes/demo            # 你改名了，或者下的是那个版本
+    python BoundLopeGL-release-v1.py scenes/demo    # 发行版就叫这个
+    python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-draft3.py
+    BoundLopeGL-release-v1.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -112,8 +112,8 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-draft3.py scenes/demo_big
-    python BoundLopeGL-draft3.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.py scenes/demo_big
+    python BoundLopeGL-release-v1.py scenes/demo 1280 800
 
 引擎固定渲 480×300，窗口只是把它放大，所以窗口开大不花钱。
 
@@ -124,7 +124,7 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-draft3.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
