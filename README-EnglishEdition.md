@@ -113,7 +113,7 @@ Controls, once the window is up:
 
     W A S D        move along the ground
     Space / Shift  up / down
-    arrow keys     look around
+    mouse          look around (the cursor is grabbed by the window, nothing to hold)
     Esc            quit
 
 The title bar carries the live frame rate. Startup is slower than the frame rate suggests: the

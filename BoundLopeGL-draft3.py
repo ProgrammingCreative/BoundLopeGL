@@ -1025,7 +1025,7 @@ def demo_scene():
 def main(argv=None):
     """python 你下载的那个文件名.py [场景目录] [宽 高] [--frames N]
 
-    WASD 平移、空格/Shift 升降、方向键转头、Esc 退出，标题栏实时显示帧率。
+    WASD 平移、空格/Shift 升降、移动鼠标转头、Esc 退出，标题栏实时显示帧率。
     不给场景就是 scenes/demo；不给尺寸就是 960x600（引擎内部固定 480x300，窗口只做放大）。
     --frames N 是自动化验证用的：跑 N 帧就退出。"""
     import sys
@@ -1046,7 +1046,10 @@ def main(argv=None):
     cam=[float(v) for v in c['pos']];yaw=float(c['yaw']);pitch=float(c['pitch'])
     pygame.init()
     sur=pygame.display.set_mode((W,H));pygame.display.set_caption('BoundLopeGL')
+    pygame.event.set_grab(True);pygame.mouse.set_visible(False)    # 鼠标锁在窗口里、光标藏起来，转头全靠它
     clk=pygame.time.Clock();fps=0.0;n=0
+    pygame.mouse.get_rel()                                         # 丢掉开窗前攒下的位移，否则一进场就猛转一下
+    sens=0.0022                                                    # 每像素多少弧度：大约 450 像素转 60 度
     while True:
         dt=max(clk.tick(0)/1000.0,1e-4)
         for e in pygame.event.get():
@@ -1063,10 +1066,12 @@ def main(argv=None):
         if k[pygame.K_LSHIFT] or k[pygame.K_RSHIFT]:cam[1]-=sp
         if cam[1]<1.0:cam[1]=1.0
         elif cam[1]>WY-1.0:cam[1]=WY-1.0
-        if k[pygame.K_RIGHT]:yaw+=1.8*dt
-        if k[pygame.K_LEFT]:yaw-=1.8*dt
-        if k[pygame.K_UP]:pitch-=1.2*dt            # 注意 pitch 正方向是往下，所以上箭头是减
-        if k[pygame.K_DOWN]:pitch+=1.2*dt
+        mx,my=pygame.mouse.get_rel()               # 鼠标位移就是转头量，跟帧率无关，不会快慢不一
+        if mx or my:
+            yaw+=mx*sens
+            pitch+=my*sens                         # pitch 正方向是往下：鼠标往下推就是低头
+            if pitch<-1.55:pitch=-1.55             # 别让视线翻过头顶
+            elif pitch>1.55:pitch=1.55
         eng.render(cam,yaw,pitch,0,0,b['sun'],[],r['ao'],r['skip16'],r['fl'])
         s=pygame.surfarray.make_surface(np.ascontiguousarray(eng.read()[:,::-1,:]))   # GL 行 0 在底部，翻一下
         if s.get_size()!=(W,H):s=pygame.transform.scale(s,(W,H))
