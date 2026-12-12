@@ -1,0 +1,6 @@
+{
+  "world": {"source": "height.png", "maxh": 40, "solid": 1, "surface": 1},
+  "camera": {"pos": [64, 42, 8], "yaw": 0.0, "pitch": 0.36},
+  "sun": {"dir": [0.4, -0.8, 0.3]},
+  "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false}
+}

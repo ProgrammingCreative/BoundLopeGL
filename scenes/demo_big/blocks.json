@@ -1,0 +1,12 @@
+{
+  "blocks": [
+    {
+      "id": 1,
+      "name": "big_stone",
+      "top": "tex/grass_top.png",
+      "side": "tex/stone.png",
+      "bottom": "tex/stone.png",
+      "size": 4
+    }
+  ]
+}
