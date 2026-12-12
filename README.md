@@ -38,15 +38,16 @@ BoundLopeGL   渲染器类：sync 世界 / render 一帧 / read 取回像素 / r
 
 build_macro(W3D)                 体素表 → 16³ 粗盒占用表，省得有人手算
 load_atlas(base, blocks=None)    blocks.json + PNG → TEXS、TEXA、S_FACE、发光 id、名字表
-load_sizes(base, blocks=None)    blocks.json 里的 size → {方块 id: 边长}
-build_bsize(W3D, sizes=None)     {id: 边长} → 每格一个边长字节（见「方块大小」一节）
+load_sizes(base, blocks=None)    blocks.json 里的 size → {方块 id: (sx, sy, sz)} 浮点
+build_blocks(W3D, sizes=None)    尺寸 → (BID, BTAB)：每格归哪个方块，外加着色器要的盒子表
+                                 （见「方块大小」一节）
 build_light(W3D, emissive=None)  天光与方块光，各 0..15
 load_world(spec, base=".")       .npy / PNG 高度图 / 生成器 → W3D
 load_scene(path)                 场景目录 → 一个包：数组 + 相机 + 太阳 + 开关
 make_engine(ctx, bundle)         包 → 现成的渲染器（顺手把数组变成 C 连续）
 demo_scene()                     同样的包，纯内存生成，不需要任何文件
 
-运行入口（`python BoundLopeGL.py` 背后就是它）
+运行入口（运行那个 .py 文件时背后就是它）
 
 main(argv=None)                  场景目录、窗口尺寸、键盘相机、每帧渲一次
 
@@ -58,24 +59,46 @@ main(argv=None)                  场景目录、窗口尺寸、键盘相机、�
 - Python 3.10 以上
 - 依赖包：moderngl 5.x、numpy、numba、pillow、pygame-ce
 
-pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张纹理），但仓库自带的那段运行入口
-要用它，所以直接把仓库拉下来跑就得装。
+pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张纹理），但文件底部那段运行入口要用
+它，所以直接把仓库拉下来跑就得装。
 
 
-跑起来
+装环境
 ------
-这是一个 clone 下来直接运行的仓库，不是一个装完再 import 的包。它不在 PyPI 上，也没有一个
-名叫 BoundLopeGL 的模块供你 import：引擎就是一个文件，运行这个文件就会开一个窗口。
+没有"装个包再 import"这条路，这是一个下载下来直接运行的程序。两种拿法，依赖都自己装。
+
+整仓库（代码 + 文档 + requirements + 场景）：
 
     git clone <仓库地址> BoundLopeGL
     cd BoundLopeGL
+    pip install -r requirements.txt
+
+只要单文件（Releases 里那个裸引擎）：
+
+    pip install moderngl numpy numba pillow pygame-ce
+
+虚拟环境可选，只是别把全局 Python 搞脏：
 
     python -m venv .venv
     .venv\Scripts\activate            # Windows
     source .venv/bin/activate         # macOS / Linux
 
-    pip install -r requirements.txt
-    python BoundLopeGL.py scenes/demo
+
+跑起来
+------
+**运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
+的那一条：
+
+    python BoundLopeGL-draft3.py scenes/demo     # 你下的是这个就跑这个
+    python BoundLopeGL.py scenes/demo            # 你改名了，或者下的是那个版本
+
+**scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
+要一起下、放在同一层目录：
+
+    BoundLopeGL-draft3.py
+    scenes/
+      demo/          scene.json、blocks.json、tex/*.png
+      demo_big/      同上，方块是 4 格大的
 
 窗口起来以后：
 
@@ -89,22 +112,23 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL.py scenes/demo_big
-    python BoundLopeGL.py scenes/demo 1280 800
+    python BoundLopeGL-draft3.py scenes/demo_big
+    python BoundLopeGL-draft3.py scenes/demo 1280 800
 
 引擎固定渲 480×300，窗口只是把它放大，所以窗口开大不花钱。
 
 
-不用数据层，直接开一帧
-----------------------
-数据层存在的意义是让场景成为数据而不是代码。如果你改的是引擎本身，可以完全绕开它，自己把数组
-喂给构造函数——运行入口内部就是这么写的：
+从自己的脚本里用引擎
+--------------------
+这个文件是"程序"，不是一个规规矩矩的模块，所以按路径加载它，名字随你起——文件名里带连字符也照样
+能加载：
 
-    import moderngl
-    from BoundLopeGL import BoundLopeGL
+    import importlib.util, moderngl
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-draft3.py")
+    blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
-    eng = BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
+    eng = blg.BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
 
     eng.render(cam=(64.0, 30.0, 64.0), yaw=0.0, pitch=1.2,
                OX=0, OZ=0, LD=(0.4, -0.8, 0.3),
@@ -113,26 +137,27 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
     rgb = eng.read()      # (480, 300, 3) uint8，行 0 是画面底部
     dep = eng.dep         # (480, 300) float32，每像素命中距离
 
-世界改了以后调一次 eng.sync(W3D, LIGHT, BLIGHT, MACRO, BSIZE)：掩码和距离场一起更新（距离场只
-重算改动点附近的窗口）。构造函数已经 sync 过一次，所以第一次 render 就有画面。BSIZE 不传就
-维持原来的块边界。
+世界改了以后调一次 eng.sync(W3D, LIGHT, BLIGHT, MACRO, BID, BTAB)：掩码和距离场一起更新（距离场
+只重算改动点附近的窗口）。构造函数已经 sync 过一次，所以第一次 render 就有画面。BID/BTAB 不传
+就维持原来的方块盒子。
 
 
 接口
 ----
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
-            sdf=True, pyr=False, skip16=True, stat=False, BSIZE=None)
+            sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None)
 
     ctx      已建好的 moderngl 上下文，要 require=430
     sdf      C 分支：距离场跳跃，默认开
     pyr      D 分支：金字塔跳跃，默认关（依赖 sdf）
     skip16   A 分支：16³ 粗盒跳跃，默认开
     stat     统计计数器（每像素一次原子加，很慢，只用来量数据）
-    BSIZE    uint8 (128,96,128)，每格所属方块的边长，由 build_bsize 生成；None 就是全 1
+    BID      uint16 (128,96,128)，每格归哪个自定义方块，0 就是普通格，由 build_blocks 生成
+    BTAB     float32 方块表，每块两个纹素（原点、三轴边长），同样由 build_blocks 生成
 
-sync(W3D, LIGHT, BLIGHT, MACRO, BSIZE=None)
+sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None)
     世界真变了才调。重传三张体素纹理、重建 4³ 掩码；距离场走增量补丁，改动太多就全图重算。
-    方块大小也变了就把 BSIZE 一起传进来，不然还是老的边长。
+    方块大小也变了就把 BID/BTAB 一起传进来，不然还是老的盒子。
 
 render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
     cam     相机位置，浮点格坐标
@@ -164,7 +189,8 @@ release()
     TEXS     uint8  (N, 16, 16, 3)   贴图集，一格 16×16
     TEXA     uint8  (N, 16, 16)      对应 alpha
     S_FACE   uint8  (16, 16, 3)      单张面部贴图，取中心像素给可动盒的头上色
-    BSIZE    uint8  (128, 96, 128)   这一格所属方块的边长，1..32
+    BID      uint16 (128, 96, 128)   这一格归哪个自定义方块，0 = 普通格
+    BTAB     float32 (H, W, 4)       方块表：每块两个纹素，先原点再三轴边长
 
 每个方块占连续 3 层：层号 = id * 3 + face，面的顺序按着色器真正采样的来——
 0 = 底面、1 = 侧面、2 = 顶面。朝上的面取样的是第 2 层（着色器里 tface == 2），
@@ -173,21 +199,40 @@ release()
 
 方块大小
 --------
-方块可以比一格大。大小写在 blocks.json 的 "size" 里（默认 1），由 build_bsize 落实成
-每格一个边长。合并按两条规矩来：
+方块可以不是一格大，尺寸是任意浮点。大小写在 blocks.json 的 "size" 里（默认 1，写 1.5 就是悬浮的
+1.5 格；写 [2, 1.5, 3] 就是三轴各不同），由 build_blocks 落实成两样东西：
 
-    - 只有整个 K³ 区域都是同一个 id 才合并；
-    - 块的角对齐到 K 的倍数，所以着色器只凭「格坐标 + 边长」就能反推原点：i - i%K。
-      这也是 GPU 上不用存一张原点表的原因。
+    BID     每格一个 uint16：这一格归几号方块，0 = 普通格
+    BTAB    浮点表，每块两个纹素：先原点 xyz，再三轴边长 xyz
 
-用之前要知道的三件事：
+着色器读到编号就去表里取盒子、跟盒子求交，交点就是表面。所以 1.5 的块真的只有 1.5 宽，面可以落在
+格子正中间。
 
-    - K 得能整除那个轴的世界尺寸才会一直用到边上，剩下的条带按 1 画，不会报错也不会画歪；
-    - 边长 K 的方块需要 K 格同种材料的厚度，一格厚的草皮永远合不成 2×，所以「草皮盖土」
-      的地形就是 1× 的草 + 合并过的土。想要看得见大块，就把地表本身做厚、并把 size 给它；
-    - 几何不变：两种情况下实心的格子完全一样，变的只有贴图比例（一整张图铺满整块面，而不是
-      每格重复一次）。AO、光照、命中距离一律还是按格算，和全 1 尺寸完全相同——按整块面插值的
-      版本试过并撤掉了，因为一个被挡住的角会摊到四分之一块面上，看着就是一块黑斑。
+块怎么占格子：
+
+    - 占的格数按轴各算 ceil(边长)：1.5 占 2 格，4 占 4 格；
+    - 只有整块区域都是同一个 id 才合并，块角对齐到自己格数的倍数（体积大的先抢，小的绕着塞）；
+    - 合并不了的地方保持普通格（编号 0），不报错。
+
+真正会看见什么，这就是跟"只管整数"的方案最大的区别：
+
+    - 整数尺寸（2、4、8）严丝合缝：没有缝，表面位置和 1× 完全一致，所以 2× 的世界几何上等于
+      1× 的世界；变的只是贴图比例——一整张图铺满整块面，而不是每格重复一次（平地实测：96% 的
+      像素有变化，最大差 15/255，全部来自拉伸）；
+    - 非整数尺寸会留下真实的缝，宽度 = ceil(边长) - 边长。1.5 的块两侧各有 0.5 的缝，平地上
+      看着像细线，在断崖上看着像一道道槽；
+    - 有缝之后实心世界就不封闭了：1.5 的点阵里竖着 0.5 宽的缝从底通到顶，射线直接穿出去看见
+      天空。实测一整块实心平地：尺寸 1 和 2 是 0 个天空像素，尺寸 1.5 约 3% 的画面是天空。
+      这是"方块之间真有缝"的正确结果，不是 bug——要封闭的世界就用整数尺寸；
+    - 小于 1 的尺寸画出来是四周都留缝的小方块，在实心世界里等于能看穿地板。世界网格就是一格，
+      方块不可能比它脚下的网格更密；
+    - AO、光照、命中距离一律还是按格算：按整块面插值的版本试过并撤掉了，因为一个被挡住的角会
+      摊到四分之一块面上，看着就是一块黑斑；
+    - 一个块跨好几格时只贴一次面，半透明的块不会把自己的面反复叠上去。
+
+不用尺寸的时候不花钱：BID 全 0，每格走原来那条路径，代价只是每次命中多一次纹理读加一次比较。
+480×300 在 Intel Arc 140T 上实测：不带尺寸 1.277 ms/帧，带上这段判断 1.286 ms，4 格块的世界
+1.304 ms——都在跑动噪声范围内。
 
 
 场景（数据，不是代码）
@@ -231,7 +276,7 @@ blocks.json：
     top / side / bottom  分面贴图；哪面没给就退回 tex，再退回 color
     color                [r, g, b]，没有贴图时用
     light                0..15 的发光等级
-    size                 边长（格），1..32，默认 1，见「方块大小」
+    size                 边长，浮点，默认 1；可以是 1.5，也可以是 [2, 1.5, 3]，见「方块大小」
 
 缺文件不致命：没贴图就用调色板颜色，场景照样能出图。
 
@@ -243,8 +288,8 @@ blocks.json：
 ----------
     build_macro(W3D)                 → MACRO，16³ 占用表；别手算
     load_atlas(base, blocks=None)    → TEXS、TEXA、S_FACE、发光 id、名字表
-    load_sizes(base, blocks=None)    → {方块 id: 边长}，只有 size > 1 的才在里面
-    build_bsize(W3D, sizes=None)     → BSIZE，每格一个边长（不给 sizes 就是全 1）
+    load_sizes(base, blocks=None)    → {方块 id: (sx, sy, sz)} 浮点，只有 size≠1 的才在里面
+    build_blocks(W3D, sizes=None)    → BID、BTAB（不给 sizes 就是 BID 全 0 + 一张 1×1 占位表）
     build_light(W3D, emissive=None)  → LIGHT、BLIGHT
     load_world(spec, base=".")       → W3D
     load_scene(path)                 → 包：数组 + 相机 + 太阳 + 渲染开关（含算好的 fl）
@@ -289,7 +334,7 @@ SDF 这类跳跃在纯体素场景里几乎不赚，因为方块几何本身是�
 
 局限
 ----
-- 只画轴对齐整数方块：没有 CSG、没有任意几何、没有骨骼动画
+- 只画轴对齐方块：没有 CSG、没有任意几何、没有骨骼动画（尺寸可以是任意浮点，但方向永远轴对齐）
 - 世界尺寸固定 128×96×128，分辨率固定 480×300，都是着色器 const
 - 没有视锥/tile 剔除，每帧全屏像素全量重算
 - 透明面靠 alpha 累积，能叠的层数有限，累积到 0.95 就收束

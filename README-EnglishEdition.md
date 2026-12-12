@@ -22,8 +22,8 @@ Features
 - Output is one RGBA8 texture: RGB is color, A is hit distance / FARFOG, so fog depth comes free
 - Up to 32 dynamic SDF boxes with orientation and a face texture, intersected by the same ray
 - Scenes are data, not code: a scene folder (json + PNG) is enough, no Python edits
-- Custom block sizes: a cell can belong to a larger block (integer multiple, aligned to that
-  multiple) and the texture is stretched over the whole block face instead of repeating per cell
+- Custom block sizes: any float, per axis if you want. The block's box is intersected directly,
+  so 1.5 really is 1.5 wide (integer sizes tile exactly, non-integer ones leave gaps)
 
 
 Layout
@@ -45,15 +45,16 @@ Data layer (scenes, below the engine; the engine itself never reads a file)
 
 build_macro(W3D)                 voxel array -> 16^3 brick occupancy, so nobody computes it by hand
 load_atlas(base, blocks=None)    blocks.json + PNG -> TEXS, TEXA, S_FACE, emissive ids, names
-load_sizes(base, blocks=None)    blocks.json "size" fields -> {block id: edge length}
-build_bsize(W3D, sizes=None)     {id: edge} -> one edge-length byte per cell (see Block sizes)
+load_sizes(base, blocks=None)    blocks.json "size" fields -> {block id: (sx, sy, sz)} in floats
+build_blocks(W3D, sizes=None)    sizes -> (BID, BTAB): which block owns each cell, plus the box
+                                 table the shader intersects (see Block sizes)
 build_light(W3D, emissive=None)  sky light and block light, 0..15 each
 load_world(spec, base=".")       .npy / PNG heightmap / procedural generator -> W3D
 load_scene(path)                 scene folder -> bundle with arrays, camera, sun, flags
 make_engine(ctx, bundle)         bundle -> a ready renderer (also forces C-contiguous arrays)
 demo_scene()                     the same bundle, built with no files at all
 
-Runner (what sits behind `python BoundLopeGL.py`)
+Runner (what sits behind running the .py file)
 
 main(argv=None)                  scene folder, window size, keyboard camera, one render per frame
 
@@ -66,24 +67,47 @@ Requirements
 - Packages: moderngl 5.x, numpy, numba, pillow, pygame-ce
 
 pygame-ce is only for the window. The engine itself never draws to one -- it renders into a
-texture -- but the bundled runner uses it, so a plain checkout needs it installed.
+texture -- but the runner at the bottom of the file uses it, so a plain checkout needs it
+installed.
 
 
-Running it
+Setting up
 ----------
-This is a repository you clone and run, not a package you install and import. There is nothing on
-PyPI, there is no importable BoundLopeGL module to depend on: the engine is one file, and running
-that file opens a window.
+There is nothing to install as a package and nothing to import: this is a program you download
+and run. Two ways to get it, and you install dependencies yourself either way.
+
+Full repository (code + README + requirements + scenes):
 
     git clone <repository url> BoundLopeGL
     cd BoundLopeGL
+    pip install -r requirements.txt
+
+Single file (the bare engine from Releases):
+
+    pip install moderngl numpy numba pillow pygame-ce
+
+A virtual environment is optional but keeps your global Python clean:
 
     python -m venv .venv
     .venv\Scripts\activate            # Windows
     source .venv/bin/activate         # macOS / Linux
 
-    pip install -r requirements.txt
-    python BoundLopeGL.py scenes/demo
+
+Running it
+----------
+Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
+command is not always the same one:
+
+    python BoundLopeGL-draft3.py scenes/demo       # if that is the file you have
+    python BoundLopeGL.py scenes/demo              # if you renamed it or got that build
+
+The scenes folder is required. Without it there is no world to load and the engine has nothing
+to draw, so download scenes/ together with the .py file and keep the two side by side:
+
+    BoundLopeGL-draft3.py
+    scenes/
+      demo/          scene.json, blocks.json, tex/*.png
+      demo_big/      the same, with 4-cell blocks
 
 Controls, once the window is up:
 
@@ -98,23 +122,24 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL.py scenes/demo_big
-    python BoundLopeGL.py scenes/demo 1280 800
+    python BoundLopeGL-draft3.py scenes/demo_big
+    python BoundLopeGL-draft3.py scenes/demo 1280 800
 
 The engine always renders at 480x300 and the window only scales that up, so a larger window costs
 nothing.
 
 
-The same frame, without the data layer
---------------------------------------
-The data layer exists so that scenes are data rather than code. If you are working on the engine
-itself, skip it and hand the constructor arrays -- this is what the runner does inside:
+Using the engine from your own script
+-------------------------------------
+The file is a program, not a tidy module, so import it by path under whatever name you like --
+that works even when the file name contains dashes:
 
-    import moderngl
-    from BoundLopeGL import BoundLopeGL
+    import importlib.util, moderngl
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-draft3.py")
+    blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
-    eng = BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
+    eng = blg.BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
 
     eng.render(cam=(64.0, 30.0, 64.0), yaw=0.0, pitch=1.2,
                OX=0, OZ=0, LD=(0.4, -0.8, 0.3),
@@ -123,28 +148,29 @@ itself, skip it and hand the constructor arrays -- this is what the runner does 
     rgb = eng.read()      # (480, 300, 3) uint8, row 0 is the bottom of the image
     dep = eng.dep         # (480, 300) float32, per-pixel hit distance
 
-After the world changes, call eng.sync(W3D, LIGHT, BLIGHT, MACRO, BSIZE) once: masks and the
+After the world changes, call eng.sync(W3D, LIGHT, BLIGHT, MACRO, BID, BTAB) once: masks and the
 distance field are updated together (only windows around changed cells are rebuilt). The
-constructor already syncs, so the very first render has a picture. Omit BSIZE and the block edges
-stay as they were.
+constructor already syncs, so the very first render has a picture. Omit BID and BTAB and the
+block boxes stay as they were.
 
 
 API
 ---
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
-            sdf=True, pyr=False, skip16=True, stat=False, BSIZE=None)
+            sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None)
 
     ctx      an existing moderngl context, created with require=430
     sdf      branch C, distance-field hop, on by default
     pyr      branch D, pyramid hop, off by default (depends on sdf)
     skip16   branch A, 16^3 brick hop, on by default
     stat     enable the statistics counters (one atomic add per pixel, very slow, profiling only)
-    BSIZE    uint8 (128, 96, 128) edge length per cell, from build_bsize; None means "all 1"
+    BID      uint16 (128, 96, 128) block index per cell, from build_blocks; None means "all plain"
+    BTAB     float32 block table from build_blocks, two texels per block (origin, edge lengths)
 
-sync(W3D, LIGHT, BLIGHT, MACRO, BSIZE=None)
+sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None)
     Call only when the world actually changed. Re-uploads the three voxel textures and rebuilds
     the 4^3 masks; the distance field is patched incrementally, or fully rebuilt if too much moved.
-    Pass BSIZE whenever the block sizes changed too, otherwise the old edges stay in place.
+    Pass BID and BTAB whenever the block sizes changed too, otherwise the old boxes stay in place.
 
 render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
     cam      camera position in floating-point cell coordinates
@@ -179,7 +205,8 @@ as (z, y, x) internally).
     TEXA     uint8  (N, 16, 16)      matching alpha
     S_FACE   uint8  (16, 16, 3)      one face texture; its center pixel colors the head of a
                                      dynamic box
-    BSIZE    uint8  (128, 96, 128)   edge length of the block that cell belongs to, 1..32
+    BID      uint16 (128, 96, 128)   which custom block owns that cell, 0 = plain cell
+    BTAB     float32 (H, W, 4)       block table: two texels per block, origin then edge lengths
 
 Each block occupies three consecutive layers of the atlas: layer = id * 3 + face, with the order
 the shader actually samples -- 0 = bottom, 1 = side, 2 = top. Up-facing surfaces sample layer 2
@@ -189,26 +216,49 @@ every floor. TEXS needs at least (max block id + 1) * 3 layers.
 
 Block sizes
 -----------
-A block can be bigger than one cell. Sizes live in blocks.json ("size": K, default 1) and are
-resolved by build_bsize, which merges cells into K x K x K blocks under two rules:
+A block can be a different size than one cell, and any float is allowed. Sizes live in
+blocks.json ("size": 1.5, or "size": [2, 1.5, 3] for per-axis values, default 1) and are
+resolved by build_blocks, which produces two things:
 
-    - a region is merged only if all K^3 cells hold the same block id;
-    - block corners sit on multiples of K, so the shader derives the corner as i - i % K from
-      the cell index and the edge alone. That is why no origin table is needed on the GPU.
+    BID    one uint16 per cell: which block that cell belongs to, 0 = a plain cell
+    BTAB   a float table, two texels per block: origin xyz, then the three edge lengths
 
-Consequences worth knowing before you pick K:
+The shader reads the id, fetches the box, intersects the box, and that is the surface. So a
+1.5 block really is 1.5 wide, and its face can sit in the middle of a cell.
 
-    - K has to divide the world in that axis to be used all the way to the edge. Leftover
-      strips stay at 1 instead of raising an error, so nothing is ever drawn wrong.
-    - a size-K block needs K cells of the same material. A one-cell-thick surface layer can
-      never be a 2x block, so a "grass on top, dirt below" terrain shows 1x grass and merged
-      dirt. If you want visible big blocks, make the surface itself thick and give that id
-      the size.
-    - the geometry does not change: the same cells are solid either way. Only the texture
-      scale changes -- one tile stretched over the whole block face instead of repeating per
-      cell. Ambient occlusion, lighting and depth stay per cell, exactly as with size 1: a
-      block-wide AO interpolation was tried and reverted, because a single occluded corner
-      smeared over a quarter of the face and read as a black patch.
+How a block gets its cells:
+
+    - the cell footprint is ceil(size) per axis, so 1.5 needs 2 cells and 4 needs 4
+    - a region is merged only if every cell of it holds the same block id, and block corners
+      sit on multiples of the footprint (bigger blocks claim first, smaller ones fit around)
+    - cells that cannot be merged stay plain (id 0) instead of raising an error
+
+What you actually see, and this is the difference from an integer-only scheme:
+
+    - integer sizes (2, 4, 8) tile exactly: no gaps, and the surface sits exactly where it did,
+      so a 2x world is geometrically identical to a 1x world. What changes is the texture scale --
+      one tile stretched over the whole block face instead of repeating per cell (measured on a
+      flat world: 96% of pixels differ, by at most 15/255, purely from the stretch).
+    - a non-integer size leaves real gaps of ceil(size) - size. 1.5 gives a 0.5 gap on two
+      sides of every block; on flat ground that reads as thin seams, on a cliff as slots.
+    - with gaps, a solid world is no longer sealed: a 1.5 lattice has 0.5-wide shafts running
+      straight down through it, and rays go through them to the sky. Measured on a fully solid
+      flat world: 0 sky pixels at size 1 and 2, about 3% of the frame at size 1.5. That is
+      correct behaviour for cubes with gaps, not a bug -- if you need a sealed world, use an
+      integer size.
+    - sizes below 1 are drawn as small cubes with gaps all around them, which in a sealed
+      world means looking through the floor. The world grid is one cell, so a block cannot be
+      denser than the grid it is built from.
+    - AO, lighting and depth stay per cell: a block-wide AO interpolation was tried and
+      reverted, because one occluded corner smeared over a quarter of the face and read as a
+      black patch.
+    - a block is shaded once even when it spans several cells, so a translucent block no
+      longer stacks its own faces.
+
+Cost when you do not use it: BID is all zeros, every cell takes the plain path, and the only
+price is one extra texture read plus a comparison per hit. Measured at 480x300 on an Intel
+Arc 140T: 1.277 ms/frame without sizes, 1.286 ms with the check in place, and 1.304 ms with
+a size-4 world (all inside run-to-run noise).
 
 
 Scenes (data, not code)
@@ -266,8 +316,8 @@ Loader API
 ----------
     build_macro(W3D)                 -> MACRO, 16^3 occupancy; never build this by hand
     load_atlas(base, blocks=None)    -> TEXS, TEXA, S_FACE, emissive ids, name map
-    load_sizes(base, blocks=None)    -> {block id: edge length}, only for ids with "size" > 1
-    build_bsize(W3D, sizes=None)     -> BSIZE, per-cell edge length (no sizes means all 1)
+    load_sizes(base, blocks=None)    -> {block id: (sx, sy, sz)} floats, only for ids whose size != 1
+    build_blocks(W3D, sizes=None)    -> BID, BTAB (no sizes means BID all zeros, a 1x1 dummy table)
     build_light(W3D, emissive=None)  -> LIGHT, BLIGHT
     load_world(spec, base=".")       -> W3D
     load_scene(path)                 -> bundle: arrays + camera + sun + render flags (fl included)
