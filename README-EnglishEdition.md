@@ -24,6 +24,11 @@ Features
 - Scenes are data, not code: a scene folder (json + PNG) is enough, no Python edits
 - Custom block sizes: any float, per axis if you want. The block's box is intersected directly,
   so 1.5 really is 1.5 wide (integer sizes tile exactly, non-integer ones leave gaps)
+- Arbitrary voxel shapes: drop a MagicaVoxel .vox in as an instance. Fitting it into one cell
+  gives you "a block of any shape", spanning several cells gives you "an object of any shape",
+  and both run through the same code; orientation is limited to multiples of 90 degrees. When a
+  world has no instances that branch is not even compiled into the shader, so plain terrain costs
+  nothing
 
 
 Layout
@@ -48,6 +53,10 @@ load_atlas(base, blocks=None)    blocks.json + PNG -> TEXS, TEXA, S_FACE, emissi
 load_sizes(base, blocks=None)    blocks.json "size" fields -> {block id: (sx, sy, sz)} in floats
 build_blocks(W3D, sizes=None)    sizes -> (BID, BTAB): which block owns each cell, plus the box
                                  table the shader intersects (see Block sizes)
+load_vox(path)                   MagicaVoxel .vox -> voxel indices (1..255) + a 256-color palette
+build_instances(W3D, models, insts, base)
+                                 scene.json "models"/"instances" -> IID, MINS, MODELS, PAL
+                                 (see Voxel models)
 build_light(W3D, emissive=None)  sky light and block light, 0..15 each
 load_world(spec, base=".")       .npy / PNG heightmap / procedural generator -> W3D
 load_scene(path)                 scene folder -> bundle with arrays, camera, sun, flags
@@ -98,13 +107,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-release-v1.py scenes/demo    # that is the release file name
+    python BoundLopeGL-release-v1.1.0.py scenes/demo    # that is the release file name
     python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-release-v1.py
+    BoundLopeGL-release-v1.1.0.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -122,8 +131,8 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-release-v1.py scenes/demo_big
-    python BoundLopeGL-release-v1.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.1.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.1.0.py scenes/demo 1280 800
 
 The engine always renders at 480x300 and the window only scales that up, so a larger window costs
 nothing.
@@ -135,7 +144,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.1.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -157,7 +166,8 @@ block boxes stay as they were.
 API
 ---
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
-            sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None)
+            sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
+            IID=None, MINS=None, MODELS=None, PAL=None)
 
     ctx      an existing moderngl context, created with require=430
     sdf      branch C, distance-field hop, on by default
@@ -166,11 +176,22 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     stat     enable the statistics counters (one atomic add per pixel, very slow, profiling only)
     BID      uint16 (128, 96, 128) block index per cell, from build_blocks; None means "all plain"
     BTAB     float32 block table from build_blocks, two texels per block (origin, edge lengths)
+    IID      uint16 (128, 96, 128) instance index per cell, 0 = no instance, from build_instances
+    MINS     float32 instance table, four texels per instance (bbox origin, cells spanned,
+             model z offset / palette row / voxels per cell)
+    MODELS   uint8 (D, H, W) every model's voxels stacked along z, value = palette index, 0 = empty
+    PAL      uint8 (rows, 256, 4) one palette row per model
 
-sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None)
+    The instance branch is only compiled when IID is passed. With no instances at all the
+    shader is built without that code and runs exactly like the version that never had the
+    feature (measured: -0.4%, i.e. noise). The reverse is a mistake and raises: an engine built
+    with no instances cannot later be given some via sync, because the code is not in the shader.
+
+sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None, IID=None)
     Call only when the world actually changed. Re-uploads the three voxel textures and rebuilds
     the 4^3 masks; the distance field is patched incrementally, or fully rebuilt if too much moved.
     Pass BID and BTAB whenever the block sizes changed too, otherwise the old boxes stay in place.
+    Pass IID to swap the whole instance set (only on an engine that had instances from the start).
 
 render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
     cam      camera position in floating-point cell coordinates
@@ -207,6 +228,11 @@ as (z, y, x) internally).
                                      dynamic box
     BID      uint16 (128, 96, 128)   which custom block owns that cell, 0 = plain cell
     BTAB     float32 (H, W, 4)       block table: two texels per block, origin then edge lengths
+    IID      uint16 (128, 96, 128)   which model instance owns that cell, 0 = none
+    MINS     float32 (H, W, 4)       instance table: four texels per instance -- bbox origin,
+                                     (cells spanned), (z offset in MODELS, palette row, k)
+    MODELS   uint8  (D, H, W)        every model's voxels stacked along z, value = palette index
+    PAL      uint8  (rows, 256, 4)   palette, one row of 256 RGBA per model
 
 Each block occupies three consecutive layers of the atlas: layer = id * 3 + face, with the order
 the shader actually samples -- 0 = bottom, 1 = side, 2 = top. Up-facing surfaces sample layer 2
@@ -261,6 +287,68 @@ Arc 140T: 1.277 ms/frame without sizes, 1.286 ms with the check in place, and 1.
 a size-4 world (all inside run-to-run noise).
 
 
+Voxel models (.vox instances)
+-----------------------------
+Blocks stay blocks, but you can also drop a MagicaVoxel .vox in as an "instance": one instance is
+a little cloud of voxels sitting in some cells, and the shape is up to you. The same mechanism
+covers both readings:
+
+    k = model edge length     the model exactly fills one cell -> a block of any shape
+                              (a 16^3 model with k=16)
+    k < model edge length     the model spans several cells    -> an object of any shape
+                              (a 16^3 model with k=8 occupies 2x2x2 cells)
+
+Intersection takes two steps: the ray first does a slab test against the instance's bounding box
+(the same routine the block boxes use), and once inside it walks the model's voxels with the same
+DDA. The core is still three-level hopping plus exact per-cell stepping -- there is no second
+shape system.
+
+Orientation is limited to multiples of 90 degrees (0/90/180/270). The rotation does not happen in
+the shader: np.rot90 bakes it into the voxel data in Python, so the shader contains no rotation
+code at all and rotation costs nothing extra.
+
+In a scene:
+
+    "models": {"ball": "models/ball.vox", "ramp": "models/ramp.vox"},
+    "instances": [
+      {"model": "ball", "pos": [59, 13, 64], "k": 16, "rot": 0},
+      {"model": "ball", "pos": [65, 13, 68], "k": 8,  "rot": 0},
+      {"model": "ramp", "pos": [67, 13, 64], "k": 16, "rot": 90}]
+
+    model    a name from models
+    pos      bbox origin, integer cell coordinates (instances sit on whole cells only)
+    k        how many voxels per cell: voxel edge = 1/k cell. k equal to the model's edge length
+             means "one arbitrary shape in one cell"
+    rot      multiples of 90 degrees around y; anything else raises
+
+Rules and limits (all checked at load time, nothing deferred to render time):
+
+    - an instance's cells must not contain terrain, and instances must not overlap. A cell belongs
+      either to terrain or to one instance, and a clash raises ValueError -- far cheaper than
+      comparing minimum t per pixel, and far easier to debug
+    - cells spanned = ceil(model edge / k), and it must be a whole number of cells
+    - model voxels are solid or empty, the value is a palette index; color comes from the .vox
+      RGBA chunk and transparency follows the palette alpha
+    - every model is stacked along z in one 3D texture, total depth capped at 1024 (the 3D texture
+      depth limit); going over raises
+    - only the first XYZI chunk of a .vox is read: split a multi-model MagicaVoxel file
+    - models occlude light and feed the distance field and the 16^3 bricks too. Sky light under a
+      model is identical to the same cell holding a block -- measured on a 1x1x1 solid model vs a
+      plain block in that cell: 0 pixel difference, 0 depth difference
+
+Cost (480x300, Intel Arc 140T, pure GPU time with a finish, same camera):
+
+    no instances in the world                     same as the version without the feature
+                                                  (-0.4%, i.e. noise)
+    a screen-filling wall of models vs the same
+    wall built from blocks                        +20% time, frame rate x0.83
+    a handful of distant instances                not measurable
+
+The worst case is a whole screen of model geometry: one extra bbox slab test plus a short local
+DDA per pixel. Filling the view still only costs 17%, because bbox intersection is constant time
+and usually cheaper than stepping cell by cell.
+
+
 Scenes (data, not code)
 -----------------------
 A scene is a folder. None of it needs Python:
@@ -276,7 +364,12 @@ scene.json:
     {"world":  {"gen": "hills", "base": 10, "amp": 5, "solid": 2, "surface": 3, "seed": 7},
      "camera": {"pos": [64, 26, 14], "yaw": 0.0, "pitch": 0.42},
      "sun":    {"dir": [0.4, -0.8, 0.3]},
-     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false}}
+     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false},
+     "models": {"ball": "models/ball.vox"},
+     "instances": [{"model": "ball", "pos": [64, 13, 64], "k": 16, "rot": 0}]}
+
+models and instances are optional: leave them out and you get a plain block world, with the
+instance branch not even compiled into the shader (see Voxel models).
 
 world takes one of three forms:
 
@@ -318,7 +411,9 @@ Loader API
     load_atlas(base, blocks=None)    -> TEXS, TEXA, S_FACE, emissive ids, name map
     load_sizes(base, blocks=None)    -> {block id: (sx, sy, sz)} floats, only for ids whose size != 1
     build_blocks(W3D, sizes=None)    -> BID, BTAB (no sizes means BID all zeros, a 1x1 dummy table)
-    build_light(W3D, emissive=None)  -> LIGHT, BLIGHT
+    build_light(W3D, emissive=None, extra=None) -> LIGHT, BLIGHT (instances occlude, pass extra)
+    load_vox(path)                   -> .vox voxel indices + 256-color palette
+    build_instances(W3D, models, insts, base) -> IID, MINS, MODELS, PAL
     load_world(spec, base=".")       -> W3D
     load_scene(path)                 -> bundle: arrays + camera + sun + render flags (fl included)
     make_engine(ctx, bundle)         -> a ready BoundLopeGL
@@ -370,10 +465,22 @@ Jumps like SDF barely pay off in a pure voxel scene, because block geometry is h
 grid-aligned. Their value is that the same intersection code can later eat arbitrary shapes
 (non-voxel scenes, UI panels) -- the price is maintaining a distance field.
 
+What model instances cost (paired/interleaved measurement, pure GPU time with a finish):
+
+    no instances in the world                 -0.4%, i.e. noise (the branch is not compiled in)
+    a screen-filling wall of models vs blocks  +20% time -> frame rate x0.83
+    a handful of distant instances             not measurable
+
+In other words: unless the whole screen is model geometry, the feature is essentially free.
+
 
 Limitations
 -----------
-- Axis-aligned integer blocks only: no CSG, no arbitrary geometry, no skeletal animation
+- Terrain is axis-aligned blocks only: sizes can be any float, but orientation is always axis
+  aligned. Other shapes come from .vox instances, and those are limited to multiples of 90
+  degrees (no free rotation, no non-uniform scaling, no translucency inside a model)
+- No CSG: two pieces of geometry just intersect, there is no boolean operator, and instances are
+  not even allowed to overlap each other
 - World size is fixed at 128x96x128 and resolution at 480x300, both as shader consts
 - No frustum or tile culling; every pixel is recomputed every frame
 - Blended faces rely on alpha accumulation, so only a limited number of layers stack up before

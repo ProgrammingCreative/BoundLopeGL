@@ -20,6 +20,9 @@ BoundLopeGL
 - 场景是数据不是代码：一个场景目录（json + PNG）就够，不用改 Python
 - 自定义方块大小：一格可以属于一个更大的方块（整数倍、按倍数对齐），贴图铺满整个块面而不是
   逐格重复
+- 任意体素形状：MagicaVoxel 的 .vox 直接当实例导进来。塞进一格就是"任意形状的方块"，跨几格
+  就是"任意形状的物体"，同一套代码；朝向只收 90° 的整数倍。世界里没有实例时，这段分支连编
+  都不编进着色器，纯地形场景零代价
 
 
 目录结构
@@ -41,6 +44,10 @@ load_atlas(base, blocks=None)    blocks.json + PNG → TEXS、TEXA、S_FACE、�
 load_sizes(base, blocks=None)    blocks.json 里的 size → {方块 id: (sx, sy, sz)} 浮点
 build_blocks(W3D, sizes=None)    尺寸 → (BID, BTAB)：每格归哪个方块，外加着色器要的盒子表
                                  （见「方块大小」一节）
+load_vox(path)                   MagicaVoxel 的 .vox → 体素索引（1..255）+ 256 色调色板
+build_instances(W3D, models, insts, base)
+                                 scene.json 的 models/instances → IID、MINS、MODELS、PAL
+                                 （见「模型实例」一节）
 build_light(W3D, emissive=None)  天光与方块光，各 0..15
 load_world(spec, base=".")       .npy / PNG 高度图 / 生成器 → W3D
 load_scene(path)                 场景目录 → 一个包：数组 + 相机 + 太阳 + 开关
@@ -89,13 +96,13 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-release-v1.py scenes/demo    # 发行版就叫这个
+    python BoundLopeGL-release-v1.1.0.py scenes/demo    # 发行版就叫这个
     python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-release-v1.py
+    BoundLopeGL-release-v1.1.0.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -112,8 +119,8 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-release-v1.py scenes/demo_big
-    python BoundLopeGL-release-v1.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.1.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.1.0.py scenes/demo 1280 800
 
 引擎固定渲 480×300，窗口只是把它放大，所以窗口开大不花钱。
 
@@ -124,7 +131,7 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.1.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -145,7 +152,8 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 接口
 ----
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
-            sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None)
+            sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
+            IID=None, MINS=None, MODELS=None, PAL=None)
 
     ctx      已建好的 moderngl 上下文，要 require=430
     sdf      C 分支：距离场跳跃，默认开
@@ -154,10 +162,19 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     stat     统计计数器（每像素一次原子加，很慢，只用来量数据）
     BID      uint16 (128,96,128)，每格归哪个自定义方块，0 就是普通格，由 build_blocks 生成
     BTAB     float32 方块表，每块两个纹素（原点、三轴边长），同样由 build_blocks 生成
+    IID      uint16 (128,96,128)，每格归第几个模型实例，0 就是没有实例，由 build_instances 生成
+    MINS     float32 实例表，每实例 4 个纹素（包围盒原点、占几格、z 偏移/调色板行/每格体素数）
+    MODELS   uint8 (D,H,W)，所有模型的体素沿 z 堆在一张 3D 纹理里，值是调色板索引，0 是空
+    PAL      uint8 (行,256,4)，一个模型一行调色板
 
-sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None)
+    传了 IID 才会把实例那段分支编进着色器；一个实例都不传时编译的是没有实例的版本，
+    跑起来跟没有这个功能时一模一样（实测 ±0%）。反过来，建引擎时没实例、后面 sync 再塞
+    实例会报错——着色器里没那段代码，得重新 make_engine。
+
+sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None, IID=None)
     世界真变了才调。重传三张体素纹理、重建 4³ 掩码；距离场走增量补丁，改动太多就全图重算。
-    方块大小也变了就把 BID/BTAB 一起传进来，不然还是老的盒子。
+    方块大小也变了就把 BID/BTAB 一起传进来，不然还是老的盒子。实例整体换了就传 IID（只支持
+    建引擎时就有实例的引擎）。
 
 render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
     cam     相机位置，浮点格坐标
@@ -191,6 +208,11 @@ release()
     S_FACE   uint8  (16, 16, 3)      单张面部贴图，取中心像素给可动盒的头上色
     BID      uint16 (128, 96, 128)   这一格归哪个自定义方块，0 = 普通格
     BTAB     float32 (H, W, 4)       方块表：每块两个纹素，先原点再三轴边长
+    IID      uint16 (128, 96, 128)   这一格归第几个模型实例，0 = 没有实例
+    MINS     float32 (H, W, 4)       实例表：每实例 4 个纹素——包围盒原点、(占几格)、
+                                     (模型在 MODELS 里的 z 偏移、调色板行、每格切几刀)
+    MODELS   uint8  (D, H, W)        所有模型的体素沿 z 堆起来，值 = 调色板索引，0 = 空
+    PAL      uint8  (rows, 256, 4)   调色板，一个模型一行 256 个 RGBA
 
 每个方块占连续 3 层：层号 = id * 3 + face，面的顺序按着色器真正采样的来——
 0 = 底面、1 = 侧面、2 = 顶面。朝上的面取样的是第 2 层（着色器里 tface == 2），
@@ -235,6 +257,55 @@ release()
 1.304 ms——都在跑动噪声范围内。
 
 
+模型实例（.vox，任意形状）
+--------------------------
+方块照旧是方块，但你可以把 MagicaVoxel 的 .vox 当"实例"放进去：一个实例 = 某几格里的一小团体素，
+形状随你。同一套机制覆盖两种用法：
+
+    k = 模型边长     模型正好塞满一格 → 任意形状的方块（16³ 的模型写 k=16）
+    k < 模型边长     模型跨好几格     → 任意形状的物体（16³ 的模型写 k=8 就占 2×2×2 格）
+
+求交分两步：射线先跟实例的包围盒做 slab 求交（跟方块盒子同一套算法），进了包围盒再在模型的体素
+里走同一条 DDA。核心还是三级跳 + 逐格精算，没有第二套形状系统。
+
+朝向只收 90° 的整数倍（0/90/180/270）。旋转不在着色器里做：Python 里 np.rot90 直接烘进体素数据，
+所以着色器一行旋转代码都没有，也就没有旋转的额外开销。
+
+场景里这么写：
+
+    "models": {"球": "models/ball.vox", "斜面": "models/ramp.vox"},
+    "instances": [
+      {"model": "球",   "pos": [59, 13, 64], "k": 16, "rot": 0},
+      {"model": "球",   "pos": [65, 13, 68], "k": 8,  "rot": 0},
+      {"model": "斜面", "pos": [67, 13, 64], "k": 16, "rot": 90}]
+
+    model    models 里的名字
+    pos      包围盒左下角，整数格坐标（实例只能落在整格上，没有半格偏移）
+    k        每格切几刀：模型体素边长 = 1/k 格。k 取模型边长就是"一格一个任意形状"
+    rot      绕 y 轴 90° 的整数倍，不是 90 的倍数直接报错
+
+规则和限制（全部在加载时检查完，不留到运行时）：
+
+    - 实例占的格子里不能有地形，实例之间也不能重叠。一格只能归地形或者归一个实例，撞了直接
+      ValueError —— 比每像素比最小 t 便宜得多，也更好查
+    - 实例占几格 = ceil(模型边长 / k)，必须是整格
+    - 模型体素只有"实心"和"空"两种，值是调色板索引；颜色来自 .vox 自带的 RGBA 块，透明度
+      跟着调色板的 alpha 走
+    - 所有模型沿 z 堆在同一张 3D 纹理里，总深度上限 1024（3D 纹理深度上限），超了报错
+    - .vox 只读第一个 XYZI 块：一个文件里拼了好几个模型的话，拆开存
+    - 模型也挡光、也进距离场和 16³ 粗盒。地下那一格的天光跟放一个同位置方块一模一样——实测
+      1×1×1 的实心模型 vs 同位置普通方块：逐像素 0 差异、命中距离 0 差异
+
+代价（480×300，Intel Arc 140T，插了 finish 的纯 GPU 时间）：
+
+    世界里没有实例                 跟不带这个功能的版本一致（实测 −0.4%，在噪声里）
+    一整面铺满视线的模型墙 vs 同形状的方块墙   +20% 时间，帧率 ×0.83
+    远处零星几个实例                只影响它自己那几列像素，量不出来
+
+最坏情况就是一整屏都是模型几何：每个像素多做一次包围盒 slab 求交加一段局部 DDA。铺满视野也只掉
+17%，因为包围盒求交是常数代价，往往比一格一格走过去还便宜。
+
+
 场景（数据，不是代码）
 ----------------------
 一个场景就是一个目录，全程不需要碰 Python：
@@ -250,7 +321,11 @@ scene.json：
     {"world":  {"gen": "hills", "base": 10, "amp": 5, "solid": 2, "surface": 3, "seed": 7},
      "camera": {"pos": [64, 26, 14], "yaw": 0.0, "pitch": 0.42},
      "sun":    {"dir": [0.4, -0.8, 0.3]},
-     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false}}
+     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false},
+     "models": {"球": "models/ball.vox"},
+     "instances": [{"model": "球", "pos": [64, 13, 64], "k": 16, "rot": 0}]}
+
+models 和 instances 可以不写——不写就是纯方块世界，着色器里连实例分支都不编（见「模型实例」）。
 
 world 有三种写法：
 
@@ -290,7 +365,9 @@ blocks.json：
     load_atlas(base, blocks=None)    → TEXS、TEXA、S_FACE、发光 id、名字表
     load_sizes(base, blocks=None)    → {方块 id: (sx, sy, sz)} 浮点，只有 size≠1 的才在里面
     build_blocks(W3D, sizes=None)    → BID、BTAB（不给 sizes 就是 BID 全 0 + 一张 1×1 占位表）
-    build_light(W3D, emissive=None)  → LIGHT、BLIGHT
+    build_light(W3D, emissive=None)  → LIGHT、BLIGHT（模型实例也算遮挡，传 extra）
+    load_vox(path)                   → .vox 的体素索引 + 256 色调色板
+    build_instances(W3D, models, insts, base) → IID、MINS、MODELS、PAL
     load_world(spec, base=".")       → W3D
     load_scene(path)                 → 包：数组 + 相机 + 太阳 + 渲染开关（含算好的 fl）
     make_engine(ctx, bundle)         → 现成的 BoundLopeGL
@@ -331,10 +408,20 @@ blocks.json：
 SDF 这类跳跃在纯体素场景里几乎不赚，因为方块几何本身是硬的、格子对齐的；它的价值在于同一套
 求交代码以后能吃任意形状（非体素场景、UI 面板），代价是多维护一层距离场。
 
+模型实例的代价（配对交替测量，插了 finish 的纯 GPU 时间，同位相机）：
+
+    世界里没有实例                      −0.4%，在噪声里（实例分支根本没编进着色器）
+    一整面铺满视线的模型墙 vs 方块墙      +20% 时间 → 帧率 ×0.83
+    远处零星几个实例                    量不出来
+
+也就是说：只要不是把整屏都塞成模型几何，这个功能基本是白送的。
+
 
 局限
 ----
-- 只画轴对齐方块：没有 CSG、没有任意几何、没有骨骼动画（尺寸可以是任意浮点，但方向永远轴对齐）
+- 地形只有轴对齐方块：方块尺寸可以是任意浮点，但方向永远轴对齐；想要别的形状就上 .vox 实例，
+  而实例的朝向只到 90° 的整数倍（不能任意角旋转、不能非均匀缩放、不能在模型内部做半透明混合）
+- 没有 CSG：两块几何相交就是相交，不做布尔运算，实例之间连重叠都不许
 - 世界尺寸固定 128×96×128，分辨率固定 480×300，都是着色器 const
 - 没有视锥/tile 剔除，每帧全屏像素全量重算
 - 透明面靠 alpha 累积，能叠的层数有限，累积到 0.95 就收束
