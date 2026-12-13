@@ -29,6 +29,10 @@ Features
   and both run through the same code; orientation is limited to multiples of 90 degrees. When a
   world has no instances that branch is not even compiled into the shader, so plain terrain costs
   nothing
+- Dynamic voxels: a model can move every frame. The look lives in a resource pack
+  (resource_pack/appearance.json), the action in a behavior pack
+  (behavior_pack/behavior.json), and positions are floats. They occupy no cells and never enter the
+  distance field, so moving rebuilds nothing -- one frame rewrites a 1.5 KB instance table
 
 
 Layout
@@ -44,7 +48,8 @@ _sdf_patch    recompute a radius-16 window for one changed cell, write back radi
 _pyr_down      downsample the field one level
 _pyr_build     build the 4-cell and 16-cell levels
 _pyr_tex       field -> R8UI textures (integer format only; R8_UNORM gets filtered and is ruined)
-BoundLopeGL   the renderer class: sync world / render one frame / read pixels back / release
+BoundLopeGL   the renderer class: sync world / render one frame / read pixels back / release /
+              spawn, dyn_tick, dyn_set, dyn_clear for dynamic instances
 
 Data layer (scenes, below the engine; the engine itself never reads a file)
 
@@ -57,6 +62,8 @@ load_vox(path)                   MagicaVoxel .vox -> voxel indices (1..255) + a 
 build_instances(W3D, models, insts, base)
                                  scene.json "models"/"instances" -> IID, MINS, MODELS, PAL
                                  (see Voxel models)
+load_appearance(path)            resource pack -> looks: model, k, tint, palette overrides, rots
+load_behavior(path, looks)       behavior pack -> entities; an unknown look raises right here
 build_light(W3D, emissive=None)  sky light and block light, 0..15 each
 load_world(spec, base=".")       .npy / PNG heightmap / procedural generator -> W3D
 load_scene(path)                 scene folder -> bundle with arrays, camera, sun, flags
@@ -167,7 +174,7 @@ API
 ---
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
             sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
-            IID=None, MINS=None, MODELS=None, PAL=None)
+            IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None)
 
     ctx      an existing moderngl context, created with require=430
     sdf      branch C, distance-field hop, on by default
@@ -181,11 +188,34 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
              model z offset / palette row / voxels per cell)
     MODELS   uint8 (D, H, W) every model's voxels stacked along z, value = palette index, 0 = empty
     PAL      uint8 (rows, 256, 4) one palette row per model
+    DYNV     {look: {orientation: (z offset, palette row, k, sx, sy, sz)}} from build_instances,
+             every dynamic look already baked for each orientation it declared
+    ENT      entities from the behavior pack (load_behavior); never required by the constructor,
+             they are just what main() feeds to spawn
 
     The instance branch is only compiled when IID is passed. With no instances at all the
     shader is built without that code and runs exactly like the version that never had the
     feature (measured: -0.4%, i.e. noise). The reverse is a mistake and raises: an engine built
     with no instances cannot later be given some via sync, because the code is not in the shader.
+
+    The dynamic branch follows the same rule with DYNV: pass it and the per-pixel instance scan is
+    compiled in; leave it out and the code is stripped, pixel-identical and no slower than a
+    version that never had dynamic voxels (measured 0 difference over nine views).
+
+spawn(name, pos=None, rot=None, motion=None, spin=None) -> index
+    Creates one dynamic instance and returns its handle (an index into s.ents). name is an entity
+    from the behavior pack or, failing that, a look name directly. pos is a float cell position
+    (the bbox origin); rot is rounded down to a multiple of 90; motion overrides the behavior
+    pack's motion for this instance only. Raises past 32 instances.
+
+dyn_tick(dt)
+    Advances every instance by dt seconds according to its motion. Pure CPU: a few dozen floats.
+
+dyn_set(index, pos=None, rot=None)
+    Places one instance by hand, bypassing the behavior pack (this is the hook for your own AI).
+
+dyn_clear()
+    Drops every dynamic instance.
 
 sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None, IID=None)
     Call only when the world actually changed. Re-uploads the three voxel textures and rebuilds
@@ -193,7 +223,7 @@ sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None, IID=None)
     Pass BID and BTAB whenever the block sizes changed too, otherwise the old boxes stay in place.
     Pass IID to swap the whole instance set (only on an engine that had instances from the start).
 
-render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
+render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl, dyn=None)
     cam      camera position in floating-point cell coordinates
     yaw      yaw in radians
     pitch    pitch in radians; positive looks down (fw.y = -sin(pitch))
@@ -203,6 +233,8 @@ render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
     ao       ambient occlusion toggle
     skip     16^3 brick hop toggle
     fl       focal length in pixels, FL = (RW/2) / tan(FOV/2)
+    dyn      None draws the instances driven by the behavior pack; a list overrides them for this
+             frame only: [("look", x, y, z, rot), ...] or [{"look": ..., "pos": ..., "rot": ...}]
 
 read()
     Reads one frame back and returns (480, 300, 3) uint8. Convention: the GL origin is
@@ -349,6 +381,108 @@ DDA per pixel. Filling the view still only costs 17%, because bbox intersection 
 and usually cheaper than stepping cell by cell.
 
 
+Dynamic voxels (behavior pack + resource pack)
+----------------------------------------------
+A static instance is part of the world: it occupies cells, feeds the distance field, occludes
+light and gets AO. A dynamic instance is the opposite -- it is computed per frame and touches none
+of the precomputed tables, so it can move (or teleport) for free and its position may be
+fractional.
+
+One dynamic instance = a look + an action, kept apart, the same split Minecraft makes between a
+resource pack and a behavior pack:
+
+    scenes/your_scene/
+      resource_pack/
+        appearance.json     the look: which model, how many voxels per cell, what color
+        models/ball.vox
+      behavior_pack/
+        behavior.json       the action: where it starts, which way it faces, how it moves
+
+appearance.json:
+
+    {"looks": {
+      "ball": {"model": "models/ball.vox", "k": 8,  "tint": [255, 200, 80]},
+      "box":  {"model": "models/box.vox",  "k": 16, "palette": {"1": [90, 140, 220, 255]}},
+      "ramp": {"model": "models/ramp.vox", "k": 8,  "rots": [0, 90]}}}
+
+    model     relative to the directory holding appearance.json (the pack brings its own models);
+              a key from models in scene.json works too
+    k         voxels per cell, same meaning as for static instances; omitted means the model's
+              longest edge, i.e. exactly one cell
+    tint      [r, g, b] multiplied over the whole model; accepts both 0..255 and 0..1
+    palette   {"palette index": [r, g, b, a]} recolors individual entries -- reskinning
+    rots      which orientations to bake for this look; all four by default, [0] saves three bakes
+
+One look takes one palette row: several colorways of the same .vox cost one upload of the voxels.
+
+behavior.json:
+
+    {"entities": {
+      "ball_1": {"look": "ball", "spawn": [64, 20, 64],
+                 "motion": {"type": "bob", "amp": 1.5, "speed": 0.4}},
+      "guard":  {"look": "box",  "spawn": [60, 15, 50], "facing": 90, "spin": 45}}}
+
+    look      must exist in the resource pack; a mismatch raises at load time, not at render time
+    spawn     initial position in floating-point cell coordinates -- the bbox origin
+    facing    initial orientation, a multiple of 90 (anything else is rounded down to 90)
+    motion    one of the built-in motions below
+    spin      degrees per second, but it only lands on 90-degree steps (45 = a quarter turn
+              every two seconds)
+
+There are exactly four motions:
+
+    {"type": "static"}                              stands still, spin still applies
+    {"type": "bob", "amp": 1.5, "speed": 0.4}       bobs up and down; amp in cells, speed in Hz,
+                                                    phase in radians
+    {"type": "orbit", "center": [64, 18, 64],       circles center; radius in cells, speed in
+     "radius": 6, "speed": 60, "dy": 2.0}           degrees per second, dy is an optional lift,
+                                                    phase in degrees
+
+Anything more elaborate is yours to write: the engine only moves the position and orientation into
+the instance table.
+
+Three levels of use, from hands-off to full control:
+
+    b = load_scene("scenes/your_scene"); eng = make_engine(ctx, b)
+    for e in b["ENT"]: eng.spawn(e["name"])      # entities declared by the behavior pack
+
+    # level 1: fully automatic, driven by the behavior pack
+    eng.spawn("ball_1")                            # a look name works too, skipping the pack
+    eng.dyn_tick(dt); eng.render(...)              # one tick per frame; render picks them up
+
+    # level 2: you compute the position (AI, physics, pathfinding)
+    i = eng.spawn("guard")
+    eng.dyn_set(i, pos=[60.5, 16.0, 50.25], rot=180)
+
+    # level 3: no state at all, this frame listens to you
+    eng.render(..., dyn=[("ball", 64.0, 20.5, 64.0, 0), ("box", 60, 15, 50, 90)])
+
+Rules, all checked at load or call time:
+
+    - at most 32 of them; one more raises (the table is 1.5 KB per frame)
+    - a dynamic instance is entirely opaque; no blending inside the model -- transparency would
+      make it hit itself over and over
+    - it does take light and fog: sky light and block light of the cell it is hit in are applied,
+      so it darkens in a cave and fades into fog with distance
+    - it does not occlude light, cast a shadow, or enter the distance field or the 16^3 bricks,
+      because those tables are built once at startup
+    - no AO either: corner AO is precomputed into the atlas, and a dynamic instance has no such
+      data, so its edges look slightly flatter than a block of the same shape
+    - a wrong name, or a look that did not bake that orientation, is simply skipped: one instance
+      missing instead of a broken frame
+    - orientation stays at multiples of 90 degrees, the same limit static instances have
+
+Cost (480x300, Intel Arc 140T, paired alternating measurement, pure GPU time with a finish):
+
+    1 instance     +2.6%
+    3 instances    +6.6%
+    32 instances   +19% (frame rate x0.84)
+
+Each instance adds one bbox slab test plus a local DDA capped at 96 steps, and only for the pixels
+it actually covers. With no dynamic instances the branch is not compiled into the shader at all
+(pixel-identical to the version without the feature, measured 0 difference).
+
+
 Scenes (data, not code)
 -----------------------
 A scene is a folder. None of it needs Python:
@@ -358,6 +492,8 @@ A scene is a folder. None of it needs Python:
       blocks.json    block table: id, name, textures, colour, light
       tex/*.png      textures, any size, resized to 16x16 with nearest-neighbour
       world.npy      optional: the world itself (a PNG heightmap or a generator also works)
+      resource_pack/ optional: looks for dynamic voxels (appearance.json + models/*.vox)
+      behavior_pack/ optional: actions for dynamic voxels (behavior.json)
 
 scene.json:
 
@@ -366,10 +502,17 @@ scene.json:
      "sun":    {"dir": [0.4, -0.8, 0.3]},
      "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false},
      "models": {"ball": "models/ball.vox"},
-     "instances": [{"model": "ball", "pos": [64, 13, 64], "k": 16, "rot": 0}]}
+     "instances": [{"model": "ball", "pos": [64, 13, 64], "k": 16, "rot": 0}],
+     "packs": {"appearance": "resource_pack/appearance.json",
+               "behavior":   "behavior_pack/behavior.json"}}
 
 models and instances are optional: leave them out and you get a plain block world, with the
 instance branch not even compiled into the shader (see Voxel models).
+
+packs is optional too: without it the loader looks for resource_pack/appearance.json and
+behavior_pack/behavior.json and treats a missing file as "no dynamic voxels" (see Dynamic voxels).
+A behavior pack without a resource pack raises -- the action knows how to move but not what it
+looks like.
 
 world takes one of three forms:
 
@@ -414,6 +557,8 @@ Loader API
     build_light(W3D, emissive=None, extra=None) -> LIGHT, BLIGHT (instances occlude, pass extra)
     load_vox(path)                   -> .vox voxel indices + 256-color palette
     build_instances(W3D, models, insts, base) -> IID, MINS, MODELS, PAL
+    load_appearance(path)            -> list of looks (model, k, tint, palette, rots)
+    load_behavior(path, looks)       -> list of entities; an unknown look raises here
     load_world(spec, base=".")       -> W3D
     load_scene(path)                 -> bundle: arrays + camera + sun + render flags (fl included)
     make_engine(ctx, bundle)         -> a ready BoundLopeGL
@@ -473,6 +618,17 @@ What model instances cost (paired/interleaved measurement, pure GPU time with a 
 
 In other words: unless the whole screen is model geometry, the feature is essentially free.
 
+What dynamic instances cost (same method):
+
+    1 instance     +2.6%
+    3 instances    +6.6%
+    32 instances   +19% (frame rate x0.84)
+
+They take a different route from static instances: a static instance lives in the world grid, so
+its cost shows up where the ray crosses its cells; a dynamic instance scans the instance table once
+per pixel, so its cost shows up with how many instances stand in front of you. 32 is the cap and
+the worst case.
+
 
 Limitations
 -----------
@@ -486,6 +642,11 @@ Limitations
 - Blended faces rely on alpha accumulation, so only a limited number of layers stack up before
   the ray terminates at 0.95
 - Hard shadows only (face orientation x light value x AO); no soft shadows
+- Dynamic instances are capped at 32, entirely opaque, and get neither AO nor shadow casting; the
+  built-in motions are only stand still, bob, orbit and 90-degree spin. For anything else, compute
+  the position yourself and call dyn_set
+- Dynamic voxels do not enter the geometric acceleration structures with the world, so they can
+  pass through blocks; collision and pathfinding are yours to write
 
 
 Roadmap

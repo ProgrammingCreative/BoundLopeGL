@@ -23,6 +23,9 @@ BoundLopeGL
 - 任意体素形状：MagicaVoxel 的 .vox 直接当实例导进来。塞进一格就是"任意形状的方块"，跨几格
   就是"任意形状的物体"，同一套代码；朝向只收 90° 的整数倍。世界里没有实例时，这段分支连编
   都不编进着色器，纯地形场景零代价
+- 动态体素：模型可以每帧动。长相放资源包（resource_pack/appearance.json），动作放行为包
+  （behavior_pack/behavior.json），位置是浮点数。它不占世界格子、不进距离场，所以动起来不用
+  重建任何表，每帧只重写 1.5 KB 的实例表
 
 
 目录结构
@@ -35,7 +38,8 @@ _sdf_patch    改一格只重算半径 16 的窗口、写回半径 8，结果等
 _pyr_down     距离场降一层
 _pyr_build    建 4 格层和 16 格层
 _pyr_tex      距离场 → R8UI 纹理（必须整数格式，R8_UNORM 会被插值毁掉）
-BoundLopeGL   渲染器类：sync 世界 / render 一帧 / read 取回像素 / release 释放
+BoundLopeGL   渲染器类：sync 世界 / render 一帧 / read 取回像素 / release 释放 /
+              spawn、dyn_tick、dyn_set、dyn_clear 管动态实例
 
 数据层（在引擎下面，引擎本身从不读文件）
 
@@ -48,6 +52,8 @@ load_vox(path)                   MagicaVoxel 的 .vox → 体素索引（1..255�
 build_instances(W3D, models, insts, base)
                                  scene.json 的 models/instances → IID、MINS、MODELS、PAL
                                  （见「模型实例」一节）
+load_appearance(path)            资源包 → look 列表：模型、k、tint、palette 覆盖、要烘的朝向
+load_behavior(path, looks)       行为包 → 实体列表；引用了不存在的 look 就在这里报错
 build_light(W3D, emissive=None)  天光与方块光，各 0..15
 load_world(spec, base=".")       .npy / PNG 高度图 / 生成器 → W3D
 load_scene(path)                 场景目录 → 一个包：数组 + 相机 + 太阳 + 开关
@@ -153,7 +159,7 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 ----
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
             sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
-            IID=None, MINS=None, MODELS=None, PAL=None)
+            IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None)
 
     ctx      已建好的 moderngl 上下文，要 require=430
     sdf      C 分支：距离场跳跃，默认开
@@ -166,17 +172,37 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     MINS     float32 实例表，每实例 4 个纹素（包围盒原点、占几格、z 偏移/调色板行/每格体素数）
     MODELS   uint8 (D,H,W)，所有模型的体素沿 z 堆在一张 3D 纹理里，值是调色板索引，0 是空
     PAL      uint8 (行,256,4)，一个模型一行调色板
+    DYNV     {look: {朝向: (z 偏移, 调色板行, 每格体素数, sx, sy, sz)}}，由 build_instances 生成：
+             每个动态 look 声明的朝向都已经烘好了
+    ENT      行为包里的实体列表（load_behavior），构造函数不强制要，main() 拿它去 spawn
 
     传了 IID 才会把实例那段分支编进着色器；一个实例都不传时编译的是没有实例的版本，
     跑起来跟没有这个功能时一模一样（实测 ±0%）。反过来，建引擎时没实例、后面 sync 再塞
     实例会报错——着色器里没那段代码，得重新 make_engine。
+
+    动态分支同理，看 DYNV：传了就把逐像素的实例扫描编进去，不传整段剥掉，跟根本没有动态体素
+    的版本逐像素一致、也不慢（实测九个视角 0 差异）。
+
+spawn(name, pos=None, rot=None, motion=None, spin=None) → 下标
+    造一个动态实例，返回句柄（就是 s.ents 的下标）。name 可以是行为包里的实体名，也可以是
+    资源包里的 look 名。pos 是浮点格坐标（包围盒原点），rot 往下取整到 90 的倍数，motion 只
+    覆盖这一个实例的动作。超过 32 个直接报错。
+
+dyn_tick(dt)
+    按各自的 motion 把这个实例推进 dt 秒。纯 CPU，几十个浮点数。
+
+dyn_set(index, pos=None, rot=None)
+    手动摆一个实例，绕过行为包——自己写 AI 就接这里。
+
+dyn_clear()
+    清掉所有动态实例。
 
 sync(W3D, LIGHT, BLIGHT, MACRO, BID=None, BTAB=None, IID=None)
     世界真变了才调。重传三张体素纹理、重建 4³ 掩码；距离场走增量补丁，改动太多就全图重算。
     方块大小也变了就把 BID/BTAB 一起传进来，不然还是老的盒子。实例整体换了就传 IID（只支持
     建引擎时就有实例的引擎）。
 
-render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
+render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl, dyn=None)
     cam     相机位置，浮点格坐标
     yaw     偏航，弧度
     pitch   俯仰，弧度；正值向下（fw.y = -sin(pitch)）
@@ -186,6 +212,8 @@ render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl)
     ao      环境光遮蔽开关
     skip    16³ 粗盒跳跃开关
     fl      焦距（像素），FL = (RW/2) / tan(FOV/2)
+    dyn     None 就画行为包驱动的那批；给列表就这一帧完全听列表的：
+            [("look", x, y, z, rot), ...] 或 [{"look": ..., "pos": ..., "rot": ...}]
 
 read()
     读回一帧，返回 (480, 300, 3) uint8。注意 GL 原点在左下，行 0 是画面底部，要翻自己翻。
@@ -306,6 +334,93 @@ release()
 17%，因为包围盒求交是常数代价，往往比一格一格走过去还便宜。
 
 
+动态体素（行为包 + 资源包）
+--------------------------
+静态实例是世界的一部分：占格子、进距离场、挡光、有 AO。动态实例反过来，它每帧现算，不碰任何预
+计算的表，所以怎么动都不用重建东西，位置也可以是小数。
+
+一个动态实例 = 长相 + 动作，两样分开放，跟 Minecraft 的行为包/资源包是一个思路：
+
+    scenes/你的场景/
+      resource_pack/
+        appearance.json     长相：用哪个模型、每格几刀、什么颜色
+        models/ball.vox
+      behavior_pack/
+        behavior.json       动作：放哪、朝向哪、怎么走
+
+appearance.json：
+
+    {"looks": {
+      "球":   {"model": "models/ball.vox", "k": 8,  "tint": [255, 200, 80]},
+      "箱子": {"model": "models/box.vox",  "k": 16, "palette": {"1": [90, 140, 220, 255]}},
+      "斜面": {"model": "models/ramp.vox", "k": 8,  "rots": [0, 90]}}}
+
+    model     相对 appearance.json 自己所在的目录（包自带模型）；写 scene.json 里 models 的键也认
+    k         每格切几刀，跟静态实例一个意思；不写就是模型最长边（正好塞满一格）
+    tint      [r, g, b] 整体乘上去，0..255 和 0..1 都认
+    palette   {"调色板索引": [r, g, b, a]} 改单个颜色，换皮肤用
+    rots      这个 look 要烘哪几个朝向，默认 0/90/180/270 全烘；只用一档就写 [0]，省三次烘焙
+
+一个 look 占调色板一行：同一个 .vox 用 tint 或 palette 出好几套配色，体素只上传一次。
+
+behavior.json：
+
+    {"entities": {
+      "滚球": {"look": "球",   "spawn": [64, 20, 64],
+               "motion": {"type": "bob", "amp": 1.5, "speed": 0.4}},
+      "守卫": {"look": "箱子", "spawn": [60, 15, 50], "facing": 90, "spin": 45}}}
+
+    look      必须在资源包里存在，对不上在加载时就报错，不留到运行时
+    spawn     初始位置，浮点格坐标，指的是包围盒原点
+    facing    初始朝向，90 的整数倍（不是就往下取整到 90）
+    motion    内置动作，见下
+    spin      每秒转多少度，但只停在 90° 的台阶上（45 就是每 2 秒跳 90°）
+
+motion 只有四种：
+
+    {"type": "static"}                              站着不动，只吃 spin
+    {"type": "bob", "amp": 1.5, "speed": 0.4}       上下摆，amp 是格，speed 是 Hz，phase 是弧度
+    {"type": "orbit", "center": [64, 18, 64],       绕 center 转圈，radius 是格，speed 是度每秒，
+     "radius": 6, "speed": 60, "dy": 2.0}            dy 是可选的抬高，phase 是度
+
+要更复杂的走位就自己写：引擎只负责把位置和朝向搬进实例表。
+
+三档用法，从省事到全控：
+
+    b = load_scene("scenes/你的场景"); eng = make_engine(ctx, b)
+    for e in b["ENT"]: eng.spawn(e["name"])      # 行为包里写好的实体，进场景先造出来
+
+    # 一档：全自动，按行为包动
+    eng.spawn("滚球")                             # 也能直接给 look 名，绕过行为包
+    eng.dyn_tick(dt); eng.render(...)             # 每帧 tick 一次，render 自己带上
+
+    # 二档：位置自己算（写 AI、物理、寻路都靠这个）
+    i = eng.spawn("守卫")
+    eng.dyn_set(i, pos=[60.5, 16.0, 50.25], rot=180)
+
+    # 三档：这一帧完全听我的，不要状态
+    eng.render(..., dyn=[("球", 64.0, 20.5, 64.0, 0), ("箱子", 60, 15, 50, 90)])
+
+规则，全部在加载/调用时检查完：
+
+    - 最多 32 个，超了 spawn 直接报错（表一帧就 1.5 KB）
+    - 动态实例整块不透明，模型内部不做半透明混合——半透明会让它反复命中自己
+    - 它吃光照和雾：命中点所在格的天光和方块光照样乘上去，所以进洞会变暗、远处会被雾吃掉
+    - 它不挡光、不投影、不进距离场和 16³ 粗盒，因为那些表是启动时算的
+    - 它也不吃 AO：角点 AO 是预计算进贴图的，动态实例没有对应数据，边缘会比同形状的方块略平
+    - dyn 表里名字写错、或者那个 look 没烘这个朝向，就当没有这个实例：少画一个，不整帧炸
+    - 朝向只收 90° 的整数倍，和静态实例同一条限制
+
+代价（480×300，Intel Arc 140T，配对交替测量，插了 finish 的纯 GPU 时间）：
+
+    1 个      +2.6%
+    3 个      +6.6%
+    32 个     +19%（帧率 ×0.84）
+
+每个实例多一次包围盒 slab 求交加一段最多 96 步的局部 DDA，而且只影响它自己盖住的那几列像素。
+没有动态实例时这段分支根本不编进着色器（跟没有这个功能逐像素一致，实测 0 差异）。
+
+
 场景（数据，不是代码）
 ----------------------
 一个场景就是一个目录，全程不需要碰 Python：
@@ -315,6 +430,8 @@ release()
       blocks.json    方块表：id、名字、贴图、颜色、发光
       tex/*.png      贴图，尺寸随意，进来最近邻缩到 16×16
       world.npy      可选：世界本体（PNG 高度图或生成器也行）
+      resource_pack/ 可选：动态体素的长相（appearance.json + models/*.vox）
+      behavior_pack/ 可选：动态体素的动作（behavior.json）
 
 scene.json：
 
@@ -323,9 +440,15 @@ scene.json：
      "sun":    {"dir": [0.4, -0.8, 0.3]},
      "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false},
      "models": {"球": "models/ball.vox"},
-     "instances": [{"model": "球", "pos": [64, 13, 64], "k": 16, "rot": 0}]}
+     "instances": [{"model": "球", "pos": [64, 13, 64], "k": 16, "rot": 0}],
+     "packs": {"appearance": "resource_pack/appearance.json",
+               "behavior":   "behavior_pack/behavior.json"}}
 
 models 和 instances 可以不写——不写就是纯方块世界，着色器里连实例分支都不编（见「模型实例」）。
+
+packs 也可以不写：不写就按约定路径去找 resource_pack/appearance.json 和
+behavior_pack/behavior.json，找不到当没有（见「动态体素」）。只有行为包没有资源包直接报错——
+动作知道要动，但不知道长什么样。
 
 world 有三种写法：
 
@@ -368,6 +491,8 @@ blocks.json：
     build_light(W3D, emissive=None)  → LIGHT、BLIGHT（模型实例也算遮挡，传 extra）
     load_vox(path)                   → .vox 的体素索引 + 256 色调色板
     build_instances(W3D, models, insts, base) → IID、MINS、MODELS、PAL
+    load_appearance(path)            → look 列表（模型、k、tint、palette、rots）
+    load_behavior(path, looks)       → 实体列表；look 对不上就报错
     load_world(spec, base=".")       → W3D
     load_scene(path)                 → 包：数组 + 相机 + 太阳 + 渲染开关（含算好的 fl）
     make_engine(ctx, bundle)         → 现成的 BoundLopeGL
@@ -416,6 +541,15 @@ SDF 这类跳跃在纯体素场景里几乎不赚，因为方块几何本身是�
 
 也就是说：只要不是把整屏都塞成模型几何，这个功能基本是白送的。
 
+动态实例的代价（同一个测法）：
+
+    1 个      +2.6%
+    3 个      +6.6%
+    32 个     +19%（帧率 ×0.84）
+
+它跟静态实例是两条路：静态实例在世界网格里，代价落在“射线走过它那几格”上；动态实例是每像素先
+扫一遍实例表，代价落在“多少个实例挡在你前面”上。32 个是上限，也是一帧最坏情况。
+
 
 局限
 ----
@@ -426,6 +560,9 @@ SDF 这类跳跃在纯体素场景里几乎不赚，因为方块几何本身是�
 - 没有视锥/tile 剔除，每帧全屏像素全量重算
 - 透明面靠 alpha 累积，能叠的层数有限，累积到 0.95 就收束
 - 只有硬阴影（面朝向 × 光照值 × AO），没有软阴影
+- 动态实例最多 32 个，整块不透明，不吃 AO、不挡光不投影；内置动作只有站着、上下摆、绕圈、
+  90° 台阶自转四种，要别的走位得自己算位置然后 dyn_set
+- 动态体素不会跟着世界一起进几何加速结构，所以它可以穿过方块，碰撞、寻路这些得自己写
 
 
 路线图

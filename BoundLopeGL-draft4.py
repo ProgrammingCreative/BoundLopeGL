@@ -39,13 +39,20 @@
 区别只在每格塞几个模型体素：k 等于模型边长就是任意形状的体素（1 小号 = 1/k 格），k 小于边长就是
 任意形状的物体。朝向只收 90° 的整数倍——旋转在 Python 里 np.rot90 烘进体素数据，着色器里一行旋转
 代码都没有。一个实例就是包围盒 + 一段局部体素 DDA，擦过包围盒就一步落到出口，不逐格回退。
-世界里没有实例时编的是 _strip_ins() 剥掉实例分支的那一份着色器，纯地形场景跟没这功能时一样快。
+世界里没有实例时编的是 _strip() 剥掉实例分支的那一份着色器，纯地形场景跟没这功能时一样快。
+
+动态实例：位置每帧给，可以是小数（半格也成），朝向只会停在 90° 的整数倍。长相来自资源包
+（resource_pack/appearance.json：模型 + k + tint + 调色板覆盖，一个 look 占一行调色板，同一个模型
+换配色不用重传体素），动作来自行为包（behavior_pack/behavior.json：spawn + motion + spin）。
+渲染上是"羊"的骨架：开射线先把每个实例的包围盒扫一遍，顺手把局部体素 DDA 走完，拿到精确命中时刻
+和颜色；主循环里只有一句 if，三个跳跃开关一行都不用改。整条分支在编译期可剥离，没有动态实例时零成本。
 
 【怎么用】
     python BoundLopeGL-release-v1.1.0.py scenes/demo                # 直接开窗口跑，要 pygame-ce
     eng=BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE)   # ctx 要 require=430
     eng.sync(W3D,LIGHT,BLIGHT,MACRO)                              # 只在世界真变了才调
     eng.render((cx,cy,cz),yaw,pitch,OX,OZ,LD,sheep,AO_ON,SKIP16,FL)
+    eng.spawn('滚球');eng.dyn_tick(dt);eng.render(...)              # 动态实例：按行为包动
     eng.img                                                        # 输出纹理，直接拿去放大/后处理
 
 尺寸是写死的：世界 128x96x128、渲染 480x300，着色器里 const 定义，改尺寸要两边一起改，
@@ -177,10 +184,16 @@ uniform sampler2D u_btab;        // 方块表，每块两个纹素：(原点xyz)
 //@INS_BEGIN@
 uniform usampler3D u_iid;        // 每格：这一格属于第几个模型实例，0=没有
 uniform sampler2D  u_mins;       // 实例表，每实例 4 个纹素：(包围盒原点)(占几格)(zoff,palRow,每格体素数,0)
-uniform usampler3D u_models;     // 所有模型沿 z 堆起来，每体素一个调色板索引，0=空
-uniform usampler2D u_pal;        // 调色板：一行 256 个 RGBA，一个模型一行
 uniform int u_insn;              // 实例个数，0 就直接绕开整条实例分支
 //@INS_END@
+//@DYN_BEGIN@
+uniform sampler2D u_dins;        // 动态实例表，每实例 3 个纹素：(原点xyz,k) (z偏移,调色板行,x边长,y边长) (z边长,0,0,0)
+uniform int u_dn;                // 动态实例个数，0 就整段不编
+//@DYN_END@
+//@MOD_BEGIN@
+uniform usampler3D u_models;     // 所有模型沿 z 堆起来，每体素一个调色板索引，0=空（静态实例和动态实例共用）
+uniform usampler2D u_pal;        // 调色板：一行 256 个 RGBA，一个 look 一行
+//@MOD_END@
 
 uniform vec3  u_cam;
 uniform float u_yaw,u_pitch,u_fl;
@@ -332,6 +345,63 @@ void main(){
             }
         }
     }
+
+//@DYN_BEGIN@
+    /* ===== 动态实例：跟羊一个骨架——开射线时先把每个实例的包围盒扫一遍，命中时刻和颜色一次算准 ===== */
+    float dvt=1e30;                  // 动态实例命中时刻（别叫 tdy：那是上面 DDA 的 y 轴步长）
+    vec3 dcol=vec3(0.0);
+    int dface=0;
+    for(int i=0;i<u_dn;i++){
+        vec4 A=texelFetch(u_dins,ivec2(3*i+0,0),0);
+        vec4 B=texelFetch(u_dins,ivec2(3*i+1,0),0);
+        vec4 C=texelFetch(u_dins,ivec2(3*i+2,0),0);
+        vec3 O=A.xyz;float vk=A.w;
+        int zo=int(B.x),pw=int(B.y);
+        vec3 Eb=vec3(B.z,B.w,C.x);
+        float tan_=-1e30,taf=1e30,tbn=-1e30,tbf=1e30,tcn=-1e30,tcf=1e30;
+        if(d.x!=0.0){float a=(O.x-ex)/d.x,c=(O.x+Eb.x-ex)/d.x;tan_=min(a,c);taf=max(a,c);}
+        if(d.y!=0.0){float a=(O.y-ey)/d.y,c=(O.y+Eb.y-ey)/d.y;tbn=min(a,c);tbf=max(a,c);}
+        if(d.z!=0.0){float a=(O.z-ez)/d.z,c=(O.z+Eb.z-ez)/d.z;tcn=min(a,c);tcf=max(a,c);}
+        float tn=max(max(tan_,tbn),tcn),tf=min(min(taf,tbf),tcf);
+        if(!(tf>tn+1e-6)||tf<=0.0)continue;                 // 这条射线根本不进这个实例的包围盒
+        float tcur=(tn>0.0)?tn:0.0;                          // 相机在盒子里就从 0 开始走
+        vec3 vp=(vec3(ex,ey,ez)-O)*vk,vd=d*vk;
+        vec3 pp=vp+(tcur+1e-5)*vd;
+        int lx=int(floor(pp.x)),ly=int(floor(pp.y)),lz=int(floor(pp.z));
+        int mx=int(Eb.x*vk+0.5),my=int(Eb.y*vk+0.5),mz=int(Eb.z*vk+0.5);
+        int slx=(vd.x>0.0)?1:-1,sly=(vd.y>0.0)?1:-1,slz=(vd.z>0.0)?1:-1;
+        float sx=(vd.x!=0.0)?1.0/abs(vd.x):1e30;
+        float sy=(vd.y!=0.0)?1.0/abs(vd.y):1e30;
+        float sz=(vd.z!=0.0)?1.0/abs(vd.z):1e30;
+        float ltx=1e30,lty=1e30,ltz=1e30;
+        if(vd.x!=0.0)ltx=tcur+abs(float(lx+((vd.x>0.0)?1:0))-pp.x)*sx;
+        if(vd.y!=0.0)lty=tcur+abs(float(ly+((vd.y>0.0)?1:0))-pp.y)*sy;
+        if(vd.z!=0.0)ltz=tcur+abs(float(lz+((vd.z>0.0)?1:0))-pp.z)*sz;
+        for(int j=0;j<96;j++){
+            if(lx<0||ly<0||lz<0||lx>=mx||ly>=my||lz>=mz)break;
+            uint cid=texelFetch(u_models,ivec3(lx,ly,lz+zo),0).r;
+            if(cid!=0u){
+                /* 三个轴的进入时刻，最大的就是真正进来的面。轴平行的分量不算：d.x==0 时
+                   ltx-sx 是 1e30-1e30=0，直接拿来当 th 会让整屏都命中在 t=0 */
+                float th=-1e30;int fa=0;
+                if(vd.x!=0.0){th=ltx-sx;fa=0;}
+                if(vd.y!=0.0){float ay_=lty-sy;if(ay_>th){th=ay_;fa=1;}}
+                if(vd.z!=0.0){float az_=ltz-sz;if(az_>th){th=az_;fa=2;}}
+                if(th>=-1e29&&th<dvt){
+                    uvec4 pc=texelFetch(u_pal,ivec2(int(cid),pw),0);
+                    dcol=vec3(float(pc.r),float(pc.g),float(pc.b));
+                    dvt=th;dface=fa;
+                }
+                break;
+            }
+            if(ltx<lty){
+                if(ltx<ltz){lx+=slx;ltx+=sx;}else{lz+=slz;ltz+=sz;}
+            }else{
+                if(lty<ltz){ly+=sly;lty+=sy;}else{lz+=slz;ltz+=sz;}
+            }
+        }
+    }
+//@DYN_END@
 
     int ix=int(floor(x0)),iy=int(floor(y0)),iz=int(floor(z0));
     int g16x=0,g16y=0,g16z=0;
@@ -551,11 +621,39 @@ void main(){
         }}
 
 
-        if(tsh<1e29&&tcell>tsh){
+        bool sh_ok=(tsh<1e29&&tcell>tsh);
+//@DYN_BEGIN@
+        sh_ok=sh_ok&&(tsh<dvt);                  // 动态实例更近就轮不到羊（标记写整行，别写进表达式里，否则不剥离时 // 会吃掉后半句）
+//@DYN_END@
+        if(sh_ok){
             acc_r=shc.x;acc_g=shc.y;acc_b=shc.z;acc_a=1.0;
             if(tsh<tmin)tmin=tsh;
             break;
         }
+
+//@DYN_BEGIN@
+        if(dvt<1e29&&tcell>dvt){          // 动态实例赢了：命中时刻和颜色预扫时就算准了，这里只补光照和雾
+            int dnx=(dface==0)?-stx:0,dny=(dface==1)?-sty:0,dnz=(dface==2)?-stz:0;
+            float br=0.45+0.55*max(0.0,float(dnx)*u_ld.x+float(dny)*u_ld.y+float(dnz)*u_ld.z);
+            vec3 hp=vec3(x0,y0,z0)+dvt*d;
+            int ox=int(floor(hp.x+float(dnx)*0.5)),oy=int(floor(hp.y+float(dny)*0.5)),oz=int(floor(hp.z+float(dnz)*0.5));
+            float sky=15.0,blk=0.0;
+            if(ox>=u_off.x&&ox<u_off.x+WX&&oy>=0&&oy<WY&&oz>=u_off.y&&oz<u_off.y+WZ){
+                sky=float(texelFetch(u_light,ivec3(oz-u_off.y,oy,ox-u_off.x),0).r);
+                blk=float(texelFetch(u_blight,ivec3(oz-u_off.y,oy,ox-u_off.x),0).r);
+            }
+            br*=0.45+0.55*(max(sky,blk)/15.0);
+            float fog=(dvt-52.0)*0.083;
+            if(fog<0.0)fog=0.0;else if(fog>1.0)fog=1.0;
+            float r2=dcol.x*br*(1.0-fog)+140.0*fog;
+            float g2=dcol.y*br*(1.0-fog)+200.0*fog;
+            float b2=dcol.z*br*(1.0-fog)+245.0*fog;
+            float w=1.0-acc_a;                // 动态实例整块不透明：半透明会让这格反复命中它自己
+            acc_r+=r2*w;acc_g+=g2*w;acc_b+=b2*w;acc_a+=w;
+            if(dvt<tmin)tmin=dvt;
+            break;
+        }
+//@DYN_END@
 
         int qx=ix-u_off.x,qy=iy,qz=iz-u_off.y;
         if(qy<0||qy>=WY||qx<0||qx>=WX||qz<0||qz>=WZ)continue;
@@ -763,13 +861,19 @@ void main(){
 }
 '''
 
-def _strip_ins(src):    # 把 //@INS_BEGIN@ ... //@INS_END@ 整段删掉：没有实例的世界编译出跟加这个功能之前一模一样的着色器
-    while '//@INS_BEGIN@' in src:
-        a=src.index('//@INS_BEGIN@');b=src.index('//@INS_END@',a)
-        src=src[:a]+src[b+len('//@INS_END@'):]
+def _strip(src,tag):    # 把 //@<tag>_BEGIN@ ... //@<tag>_END@ 整段删掉：没用到的功能连编都不编进着色器
+    b0='//@%s_BEGIN@'%tag;e0='//@%s_END@'%tag
+    while b0 in src:
+        a=src.index(b0);b=src.index(e0,a)
+        src=src[:a]+src[b+len(e0):]
     return src
 
-GPU_CS_NOINS=_strip_ins(GPU_CS)     # 纯地形场景用这一份：没多出来的寄存器压力和指令，实测跟 v1.0 一样快
+def _build_src(ins,dyn):    # 按需要哪几块功能拼着色器：没实例时编出来的代码跟没这功能时逐字相同
+    src=GPU_CS
+    if not ins:src=_strip(src,'INS')
+    if not dyn:src=_strip(src,'DYN')
+    if not (ins or dyn):src=_strip(src,'MOD')      # 模型纹理/调色板只有这两条路用得上
+    return src
 
 
 def _uni(p,name,v):        # uniform 被编译器裁掉（那条分支没编进去）就跳过，别在初始化时炸
@@ -780,13 +884,16 @@ def _uni(p,name,v):        # uniform 被编译器裁掉（那条分支没编进�
 class BoundLopeGL:
     """兔跳引擎。ctx 是已建好的 moderngl 上下文（require=430）。"""
 
-    def __init__(s,ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE,sdf=True,pyr=False,skip16=True,stat=False,BID=None,BTAB=None,IID=None,MINS=None,MODELS=None,PAL=None):
+    def __init__(s,ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE,sdf=True,pyr=False,skip16=True,stat=False,BID=None,BTAB=None,IID=None,MINS=None,MODELS=None,PAL=None,
+                 DYNV=None,ENT=None):
         if W3D.shape!=(WX,WY,WZ):raise ValueError('世界尺寸得是 %r，着色器里的 WX/WY/WZ 是 const 写死的'%((WX,WY,WZ),))
         s.ctx=ctx
         s.sdf_on=bool(sdf);s.pyr_on=bool(pyr) and s.sdf_on     # 金字塔依赖距离场，没场就没层
         s.skip16=bool(skip16);s.stat=bool(stat)
         s.ins_on=IID is not None and bool(np.asarray(IID).size) and int(np.asarray(IID).max())>0   # 有实例才编实例分支
-        s.prog=ctx.compute_shader(GPU_CS if s.ins_on else GPU_CS_NOINS)
+        s.dynv=DYNV or {}                                     # look → {朝向: (z偏移,调色板行,k,三轴世界尺寸)}
+        s.dyn_on=bool(s.dynv)                                 # 没有 look 就整段动态分支都不编
+        s.prog=ctx.compute_shader(_build_src(s.ins_on,s.dyn_on))
         s.tex=ctx.texture_array((16,16,TEXS.shape[0]),4,
             np.ascontiguousarray(np.concatenate((TEXS,TEXA[...,None]),axis=3),dtype='u1'),dtype='u1')
         s.sface=ctx.texture((16,16),4,
@@ -807,6 +914,12 @@ class BoundLopeGL:
         s.models=ctx.texture3d((s.modn.shape[2],s.modn.shape[1],s.modn.shape[0]),1,s.modn,dtype='u1')   # 模型沿 z 堆叠
         s.paln=np.zeros((1,256,4),np.uint8) if PAL is None else np.ascontiguousarray(PAL,dtype=np.uint8)
         s.pal=ctx.texture((256,s.paln.shape[0]),4,s.paln,dtype='u1')
+        s.dynmax=32                                          # 一帧最多 32 个动态实例：表才 1.5KB
+        s.dynbuf=np.zeros((3*s.dynmax,4),np.float32)          # 每实例 3 个纹素，宽度就是 96
+        s.dins=ctx.texture((3*s.dynmax,1),4,s.dynbuf,dtype='f4')
+        s.ents=[];s.beh={}                                   # 活着的动态实例；行为包里定义的模板
+        s.t=0.0
+        for e in (ENT or []):s.beh[e.get('name')]=e
         s.nins=int(s.iidn.max()) if s.iidn.size else 0
         s.occ=(W3D!=0)|(s.iidn!=0)                       # 占据图：地形和实例都算实体，跳过/距离场/粗盒全靠它
         s.light=ctx.texture3d((WZ,WY,WX),1,LIGHT,dtype='u1')
@@ -823,12 +936,13 @@ class BoundLopeGL:
         s.buf_stat=ctx.buffer(np.zeros(8,dtype='u4').tobytes())           # 只在 stat 打开时被写
         s.buf_stat.bind_to_storage_buffer(2)
         s._statn=0;s._statdone=False
-        for t in (s.tex,s.sface,s.w3d,s.bid,s.btab,s.iid,s.mins,s.models,s.pal,s.light,s.blight,s.sdftex,s.pyr4tex,s.pyr16tex):t.filter=(moderngl.NEAREST,moderngl.NEAREST)
+        for t in (s.tex,s.sface,s.w3d,s.bid,s.btab,s.iid,s.mins,s.models,s.pal,s.dins,s.light,s.blight,s.sdftex,s.pyr4tex,s.pyr16tex):t.filter=(moderngl.NEAREST,moderngl.NEAREST)
         s.img=ctx.texture((RW,RH),4)             # 输出：rgb=颜色 a=tmin/FARFOG。不能同时当 fbo 附件又当 image 写
         s.img.filter=(moderngl.NEAREST,moderngl.NEAREST)
         _uni(s.prog,'u_w3d',0);_uni(s.prog,'u_light',1);_uni(s.prog,'u_blight',2);_uni(s.prog,'u_macro',3)
         _uni(s.prog,'u_tex',4);_uni(s.prog,'u_sface',5);_uni(s.prog,'u_sdf',6);_uni(s.prog,'u_pyr4',7);_uni(s.prog,'u_pyr16',8);_uni(s.prog,'u_bid',9);_uni(s.prog,'u_btab',10)
         _uni(s.prog,'u_iid',11);_uni(s.prog,'u_mins',12);_uni(s.prog,'u_models',13);_uni(s.prog,'u_pal',14);_uni(s.prog,'u_insn',s.nins)
+        _uni(s.prog,'u_dins',15);_uni(s.prog,'u_dn',0)
         s.sheepbuf=np.zeros((32,4),dtype='f4')
         s.raw=np.empty(RH*RW*4,dtype=np.uint8)   # read_into 的落点，复用不重新分配
         s.raw4=s.raw.reshape(RH,RW,4)
@@ -866,7 +980,7 @@ class BoundLopeGL:
                     s.pyr4tex.write(np.clip(s.pyr4*(255.0/_SDF_CAP),0,255).astype(np.uint8))
                     s.pyr16tex.write(np.clip(s.pyr16*(255.0/_SDF_CAP),0,255).astype(np.uint8))
 
-    def render(s,cam,yaw,pitch,OX,OZ,LD,sheep,ao,skip,fl):
+    def render(s,cam,yaw,pitch,OX,OZ,LD,sheep,ao,skip,fl,dyn=None):
         p=s.prog
         if s.stat:                          # 前三帧开计数，第四帧读回来算平均跨格数
             if s._statn<3:
@@ -882,8 +996,29 @@ class BoundLopeGL:
                     s._statdone=True
         s.buf_m4.bind_to_storage_buffer(1)
         s.w3d.use(0);s.light.use(1);s.blight.use(2);s.macro.use(3);s.tex.use(4);s.sface.use(5);s.sdftex.use(6);s.pyr4tex.use(7);s.pyr16tex.use(8);s.bid.use(9);s.btab.use(10)
-        if s.nins:
+        ents=s.ents if dyn is None else dyn      # dyn=None：用行为包驱动的那批；给了列表就这一帧完全听列表的
+        n=0
+        if s.dyn_on:
+            buf=s.dynbuf
+            for e in ents:
+                if n>=s.dynmax:break
+                if isinstance(e,dict):look=e.get('look');pos=e.get('pos');rot=e.get('rot',0)
+                else:look=e[0];pos=e[1:4];rot=(e[4] if len(e)>4 else 0)
+                v=s.dynv.get(look)
+                if not v or pos is None:continue        # 名字写错就当没这个实例：少画一个，别整帧炸
+                t=v.get((int(rot)//90)%4*90)
+                if t is None:continue                  # 这个 look 只烘了部分朝向，缺的那档就不画
+                zo,pw,kk,sx,sy,sz=t
+                buf[3*n+0]=(float(pos[0]),float(pos[1]),float(pos[2]),kk)
+                buf[3*n+1]=(zo,pw,sx,sy)
+                buf[3*n+2]=(sz,0.0,0.0,0.0)
+                n+=1
+            s.dn=n
+            s.dins.write(buf.tobytes())               # 1.5KB，每帧整块重写比算脏区省事
+            _uni(p,'u_dn',n)
+        if s.nins or n:
             s.iid.use(11);s.mins.use(12);s.models.use(13);s.pal.use(14)   # 没实例就不占纹理单元，省掉绑定
+        if n:s.dins.use(15)
         p['u_cam']=(cam[0],cam[1],cam[2])
         p['u_yaw']=float(yaw);p['u_pitch']=float(pitch);p['u_fl']=float(fl)
         p['u_off']=(int(OX),int(OZ))
@@ -903,6 +1038,50 @@ class BoundLopeGL:
         s.ctx.memory_barrier()                            # 后面当纹理采样时，写必须已经落地
         s.img.bind_to_image(0,read=True,write=False)
 
+    # ---------- 动态实例：长相来自资源包，动作来自行为包，这里只负责把它们对上号 ----------
+    def spawn(s,name,pos=None,rot=None,motion=None,spin=None):
+        """造一个动态实例。name 可以是行为包里的实体名，也可以直接是资源包里的 look 名。
+        返回句柄（就是 s.ents 的下标）。超过 32 个直接报错——一帧的表就这么大。"""
+        if len(s.ents)>=s.dynmax:raise ValueError('动态实例最多 %d 个'%s.dynmax)
+        d=s.beh.get(name) or {}
+        look=d.get('look') or (name if name in s.dynv else None)
+        if look not in s.dynv:
+            raise ValueError('没有这个动态实例 %r：行为包里没定义，资源包里也没有同名 look'%name)
+        p=pos if pos is not None else d.get('spawn')
+        p=[float(v) for v in (p or (WX/2.0,WY/2.0,WZ/2.0))]
+        r=int(rot if rot is not None else d.get('facing',0))
+        r=(r//90)%4*90
+        m=motion if motion is not None else (d.get('motion') or {'type':'static'})
+        sp=float(spin if spin is not None else d.get('spin',0.0))
+        e={'look':look,'pos':list(p),'home':list(p),'rot':r,'rot0':r,
+           'motion':dict(m),'spin':sp,'t0':s.t}
+        s.ents.append(e)
+        return len(s.ents)-1
+
+    def dyn_tick(s,dt):
+        """按行为包往前走一步。只改 CPU 上几十个浮点数，位置可以是小数，朝向只会停在 90° 的整数倍。"""
+        s.t+=float(dt)
+        for e in s.ents:
+            m=e['motion'];tp=(m.get('type') or 'static');tt=s.t-e['t0'];h=e['home'];p=e['pos']
+            if tp=='bob':
+                p[1]=h[1]+float(m.get('amp',0.6))*math.sin(6.283185307179586*float(m.get('speed',1.0))*tt+float(m.get('phase',0.0)))
+            elif tp=='orbit':
+                c=m.get('center') or h;rr=float(m.get('radius',4.0))
+                a=math.radians(float(m.get('phase',0.0))+float(m.get('speed',60.0))*tt)
+                p[0]=float(c[0])+rr*math.cos(a);p[1]=float(c[1])+float(m.get('dy',0.0));p[2]=float(c[2])+rr*math.sin(a)
+            if e['spin']:
+                e['rot']=(e['rot0']+int(tt*e['spin']/90.0+1e-6)*90)%360     # 只能是 90 的台阶，见 README；加 1e-6 免得 60 帧累加出 2.9999
+
+    def dyn_set(s,i,pos=None,rot=None):
+        """手动改一个实例：绕过行为包自己推算位置/朝向（你自己写 AI 就靠这个）。"""
+        e=s.ents[int(i)]
+        if pos is not None:
+            p=[float(v) for v in pos];e['pos']=p;e['home']=list(p)
+        if rot is not None:e['rot']=(int(rot)//90)%4*90;e['rot0']=e['rot']
+
+    def dyn_clear(s):
+        s.ents.clear()
+
     def read(s):                            # 取回像素：out 是 (RW,RH,3)，dep 是每像素命中距离
         s.img.read_into(s.raw)              # 注意 GL 原点在左下，行 0 是画面底部
         np.copyto(s.out,s.raw4[:,:,:3].transpose(1,0,2))
@@ -911,7 +1090,7 @@ class BoundLopeGL:
         return s.out
 
     def release(s):
-        for n in ('prog','tex','sface','w3d','bid','btab','iid','mins','models','pal','light','blight','macro','sdftex','pyr4tex','pyr16tex','buf_m4','buf_stat','img'):
+        for n in ('prog','tex','sface','w3d','bid','btab','iid','mins','models','pal','dins','light','blight','macro','sdftex','pyr4tex','pyr16tex','buf_m4','buf_stat','img'):
             o=getattr(s,n,None)
             if o is not None:o.release()
 
@@ -1083,33 +1262,83 @@ def load_vox(path):
 def _yaw90(a,k):                        # 绕竖轴转 90*k 度：在 Python 里转好再上传，比在着色器里转可靠得多
     return np.ascontiguousarray(np.rot90(a,k,axes=(0,2)))
 
-def build_instances(W3D,models,insts,base='.'):
-    """scene.json 的 models + instances → (IID, MINS, MODELS, PAL)。
+def _pal_variant(pal,tint=None,ovr=None):
+    """按一个 look 改调色板：先守好 0 号（空格），再覆盖个别索引，最后整体乘 tint。返回新的 (256,4)。"""
+    p=np.array(pal,copy=True)
+    p[0]=(0,0,0,0)                      # 0 号是"空"，别让改色把它变成不透明
+    if ovr:
+        for k,v in ovr.items():
+            i=int(k)
+            if not 0<=i<256:raise ValueError('palette 里的索引 %r 超出 0..255'%(k,))
+            a=list(v)+[255]*(4-len(v))
+            p[i]=np.clip(np.array(a[:4]),0,255).astype(np.uint8)
+    if tint:
+        t=np.array(tint,dtype=np.float32)
+        if t.size!=3:raise ValueError('tint 要给三个分量 [r,g,b]')
+        if t.max()>1.0:t=t/255.0            # 写 0..255 和写 0..1 都认，最后都当乘数用
+        p[:,:3]=np.clip(p[:,:3]*t,0,255).astype(np.uint8)
+    return p
+
+def build_instances(W3D,models,insts,base='.',dyn=None):
+    """models + instances + 资源包里的 looks → (IID, MINS, MODELS, PAL, DYNV)。
     models    {"名字": "models/x.vox"}
-    instances [{"model":"名字","pos":[x,y,z],"k":8,"rot":0}]
+    instances [{"model":"名字","pos":[x,y,z],"k":8,"rot":0}]  静态：整格摆、进世界网格、参与光照和距离场
       pos 包围盒最小角（整格）；k 每个世界格切几刀；rot 绕竖轴 90 的整数倍
-    实例之间、实例与地形之间都不许占同一格，加载时就报错——不把重叠留到运行时去比最小 t。"""
+    dyn       [{"look":"名字","model":"models/x.vox","k":16,"tint":[255,200,80],
+                "palette":{"12":[90,140,70,255]},"rots":[0,90,180,270]}]
+              动态：位置每帧从行为包/render(dyn=) 来，四个朝向先烘好。
+              model 可以是 models 表里的键，也可以是与 base 相对的 .vox 路径（资源包自带模型就写路径）。
+              一个 look 占一行调色板：同一个模型想换配色，多写一个 look 就行，体素只存一份。
+    静态实例之间、静态实例与地形之间都不许占同一格，加载时就报错——不把重叠留到运行时去比最小 t。
+    动态实例不进世界网格，所以不挡光、不进距离场，也不受这些限制。"""
     W3D=np.asarray(W3D)
     IID=np.zeros(W3D.shape,np.uint16)
-    if not insts:return IID,np.zeros((1,4),np.float32),np.zeros((1,1,1),np.uint8),np.zeros((1,256,4),np.uint8)
     models=models or {}
-    cache={};palrow={};pals=[];var={};order=[];use=[]
-    for e in insts:
-        name=e.get('model')
-        if name not in models:raise ValueError('实例用了没声明的模型 %r：scene.json 的 models 里要有它'%name)
-        p=os.path.abspath(os.path.join(base,models[name]))
-        k=max(1,int(e.get('k',1)));rot=(int(e.get('rot',0))//90)%4
+    cache={};pals=[];palrow={};var={};order=[]
+    def resolve(ref):
+        if not ref:raise ValueError('模型名/路径是空的')
+        if ref in models:ref=models[ref]
+        p=os.path.abspath(os.path.join(base,ref))
+        if p not in cache:
+            if not os.path.exists(p):raise ValueError('找不到模型文件 %s（models 表里也没有 %r 这个键）'%(p,ref))
+            cache[p]=load_vox(p)
+        return p
+    def palrow_of(p,vk):
+        kk=(p,vk)
+        if kk not in palrow:
+            tint,ovr=(vk if vk else (None,None))
+            palrow[kk]=len(pals);pals.append(_pal_variant(cache[p][1],tint,dict(ovr) if ovr else None))
+        return palrow[kk]
+    def bake(p,k,rot):
+        k=int(k);k=max(cache[p][0].shape) if k<=0 else max(1,k)     # k<=0：最长边塞进一格
+        rot=(int(rot)//90)%4*90
         key=(p,rot,k)
         if key not in var:
-            if p not in cache:cache[p]=load_vox(p)
-            vox,pal=cache[p]
-            if rot:vox=_yaw90(vox,rot)
+            vox=cache[p][0]
+            if rot:vox=_yaw90(vox,rot//90)
             dx,dy,dz=vox.shape
             cx,cy,cz=(dx+k-1)//k,(dy+k-1)//k,(dz+k-1)//k      # 占几格：往上取整，跟方块 size 一个规则
             g=np.zeros((cx*k,cy*k,cz*k),np.uint8);g[:dx,:dy,:dz]=vox   # 补 0 到整格，多出来的部分必须是空气
-            if p not in palrow:palrow[p]=len(pals);pals.append(pal)
-            var[key]=[g,palrow[p],k,0];order.append(key)
-        use.append((key,e))
+            var[key]=[g,k,0];order.append(key)
+        return key
+    use=[]
+    for e in (insts or []):
+        p=resolve(e.get('model'))
+        use.append((p,bake(p,int(e.get('k',1)),int(e.get('rot',0))),palrow_of(p,None),e))   # 调色板行要先占好：PAL 是在这之后才拼的
+    DYNV={};ROWS={}                          # look → {朝向: 烘好的键}；look → 调色板行（堆完再换成真表）
+    for e in (dyn or []):
+        look=e.get('look') or e.get('model')
+        if not look:raise ValueError('资源包里有 look 没写名字')
+        p=resolve(e.get('model') or look)
+        tint=tuple(e['tint']) if e.get('tint') else None
+        ovr=e.get('palette') or None
+        if ovr:ovr={str(k):tuple(v) for k,v in ovr.items()}
+        ROWS[look]=palrow_of(p,(tint,tuple(sorted(ovr.items())) if ovr else None))
+        DYNV[look]={}
+        for r in (e.get('rots') or (0,90,180,270)):
+            DYNV[look][(int(r)//90)%4*90]=bake(p,int(e.get('k',0)),r)
+    if not order:
+        return IID,np.zeros((1,4),np.float32),np.zeros((1,1,1),np.uint8),np.zeros((1,256,4),np.uint8),DYNV
     MX=max(var[v][0].shape[0] for v in order);MY=max(var[v][0].shape[1] for v in order)
     D=sum(var[v][0].shape[2] for v in order)
     if D>1024:raise ValueError('模型沿 z 堆到 %d 层，超过 3D 纹理深度上限 1024：少用几个模型，或者把 k 调大'%D)
@@ -1117,11 +1346,11 @@ def build_instances(W3D,models,insts,base='.'):
     for v in order:                                     # 所有模型沿 z 堆进一张 3D 纹理，实例表里记 z 偏移
         g=var[v][0];gx,gy,gz=g.shape
         MOD[z:z+gz,:gy,:gx]=g
-        var[v][3]=z;z+=gz
+        var[v][2]=z;z+=gz
     PAL=np.stack(pals) if pals else np.zeros((1,256,4),np.uint8)
     n=len(use);T=np.zeros((4*n,4),np.float32)
-    for i,(key,e) in enumerate(use):
-        g,pw,kk,zo=var[key];gx,gy,gz=g.shape
+    for i,(p,key,row,e) in enumerate(use):
+        g,kk,zo=var[key];gx,gy,gz=g.shape
         cx,cy,cz=gx//kk,gy//kk,gz//kk
         ox,oy,oz=[int(t) for t in e.get('pos',(0,0,0))]
         if ox<0 or oy<0 or oz<0 or ox+cx>WX or oy+cy>WY or oz+cz>WZ:
@@ -1132,10 +1361,66 @@ def build_instances(W3D,models,insts,base='.'):
         IID[reg]=np.uint16(i+1)
         T[4*i+0,:3]=(ox,oy,oz)                          # 4 个纹素一个实例：原点 / 占几格 / (z偏移,调色板行,k)
         T[4*i+1,:3]=(cx,cy,cz)
-        T[4*i+2,:3]=(zo,pw*1.0,kk*1.0)
-    tw=1024;th=(4*n+tw-1)//tw
+        T[4*i+2,:3]=(zo,row*1.0,kk*1.0)
+    tw=1024;th=max(1,(4*n+tw-1)//tw)
     TT=np.zeros((th,tw,4),np.float32);TT.reshape(-1,4)[:4*n]=T
-    return IID,TT,MOD,PAL
+    for look,rots in DYNV.items():                      # z 偏移是堆完才定下来的，这里才换成真表
+        for r in list(rots):
+            g,kk,zo=var[rots[r]];gx,gy,gz=g.shape
+            rots[r]=(float(zo),float(ROWS[look]),float(kk),gx/kk,gy/kk,gz/kk)
+    return IID,TT,MOD,PAL,DYNV
+
+def load_appearance(path):
+    """资源包：只管长相。{"looks": {"球": {"model":"models/ball.vox","k":16,
+                                          "tint":[255,200,80],"palette":{"12":[90,140,70,255]},
+                                          "rots":[0,90,180,270]}}}
+    model 相对这个 json 自己所在的目录（包自带模型），写成 scene.json 里 models 的键也认。"""
+    cfg=json.load(open(path,encoding='utf-8-sig'))
+    looks=cfg.get('looks') or {}
+    d0=os.path.dirname(os.path.abspath(path))
+    out=[]
+    for name,d in looks.items():
+        if not isinstance(d,dict):raise ValueError('资源包 %s 里的 look %r 得是个对象'%(path,name))
+        e=dict(d);e['look']=name
+        e['model']=d.get('model') or name
+        if not os.path.isabs(e['model']):e['model']=os.path.normpath(os.path.join(d0,e['model']))
+        out.append(e)
+    return out
+
+def load_behavior(path,looks):
+    """行为包：只管动作。{"entities": {"滚球": {"look":"球","spawn":[64,24,64],"facing":0,
+            "motion":{"type":"orbit","center":[64,24,64],"radius":6,"speed":60},"spin":0}}}
+    look 必须在资源包里存在，对不上就在加载时报错，不留到运行时。"""
+    cfg=json.load(open(path,encoding='utf-8-sig'))
+    ents=cfg.get('entities') or {}
+    have={e['look'] for e in (looks or [])}
+    out=[]
+    for name,d in ents.items():
+        if not isinstance(d,dict):raise ValueError('行为包 %s 里的实体 %r 得是个对象'%(path,name))
+        look=d.get('look')
+        if not look:raise ValueError('行为包里的实体 %r 没写 look'%name)
+        if look not in have:raise ValueError('行为包里的实体 %r 引用了资源包里没有的 look %r'%(name,look))
+        e=dict(d);e['name']=name
+        out.append(e)
+    return out
+
+def _find_packs(base,pk):
+    """两个包在哪：scene.json 的 packs 写了就用写的，没写就按约定路径找，找不到当没有。"""
+    ap=pk.get('appearance');bp=pk.get('behavior')
+    if ap is None:
+        d=os.path.join(base,'resource_pack','appearance.json')
+        ap=d if os.path.exists(d) else None
+    else:
+        ap=os.path.join(base,ap)
+        if not os.path.exists(ap):raise FileNotFoundError('scene.json 指的 resource pack 不存在：%s'%ap)
+    if bp is None:
+        d=os.path.join(base,'behavior_pack','behavior.json')
+        bp=d if os.path.exists(d) else None
+    else:
+        bp=os.path.join(base,bp)
+        if not os.path.exists(bp):raise FileNotFoundError('scene.json 指的 behavior pack 不存在：%s'%bp)
+    if bp and not ap:raise ValueError('有行为包却没有资源包：动作知道要动，但不知道长什么样')
+    return ap,bp
 
 def _relax(L,iters=24):
     """6 邻域光扩散：邻居减 1 传过来，直到不再变。光照最大 15，所以十几轮必收敛。"""
@@ -1210,7 +1495,10 @@ def _assemble(base,cfg,blocks=None):
     TEXS,TEXA,S_FACE,emis,names=load_atlas(base,blocks if blocks is not None else cfg.get('blocks'))
     W3D=load_world(cfg.get('world') or {},base)
     BID,BTAB=build_blocks(W3D,load_sizes(base,blocks if blocks is not None else cfg.get('blocks')))
-    IID,MINS,MODELS,PAL=build_instances(W3D,cfg.get('models'),cfg.get('instances'),base)
+    apack,bpack=_find_packs(base,cfg.get('packs') or {})
+    looks=load_appearance(apack) if apack else []
+    ents=load_behavior(bpack,looks) if bpack else []
+    IID,MINS,MODELS,PAL,DYNV=build_instances(W3D,cfg.get('models'),cfg.get('instances'),base,looks)
     ins=(IID!=0)
     lt=cfg.get('light') or {}
     if lt.get('source'):
@@ -1222,7 +1510,7 @@ def _assemble(base,cfg,blocks=None):
     cam=cfg.get('camera') or {};r=dict(cfg.get('render') or {})
     for k,v in (('ao',True),('skip16',True),('sdf',True),('pyr',False),('fov',72.0)):r.setdefault(k,v)
     r['fl']=float(r.get('fl') or (RW/2)/math.tan(math.radians(float(r['fov']))/2))
-    return {'W3D':W3D,'BID':BID,'BTAB':BTAB,'IID':IID,'MINS':MINS,'MODELS':MODELS,'PAL':PAL,
+    return {'W3D':W3D,'BID':BID,'BTAB':BTAB,'IID':IID,'MINS':MINS,'MODELS':MODELS,'PAL':PAL,'DYNV':DYNV,'ENT':ents,
             'LIGHT':LIGHT,'BLIGHT':BLIGHT,'MACRO':build_macro(W3D,ins if ins.any() else None),
             'TEXS':TEXS,'TEXA':TEXA,'S_FACE':S_FACE,'blocks':names,
             'camera':{'pos':tuple(cam.get('pos',(WX/2.0,WY-6.0,WZ/2.0))),'yaw':float(cam.get('yaw',0.0)),'pitch':float(cam.get('pitch',1.2))},
@@ -1244,7 +1532,8 @@ def make_engine(ctx,b,stat=False):
     MACRO=np.ascontiguousarray(b['MACRO'],dtype=np.int32)
     return BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,b['TEXS'],b['TEXA'],b['S_FACE'],
         sdf=bool(r.get('sdf',True)),pyr=bool(r.get('pyr',False)),skip16=bool(r.get('skip16',True)),stat=stat,
-        BID=b.get('BID'),BTAB=b.get('BTAB'),IID=b.get('IID'),MINS=b.get('MINS'),MODELS=b.get('MODELS'),PAL=b.get('PAL'))
+        BID=b.get('BID'),BTAB=b.get('BTAB'),IID=b.get('IID'),MINS=b.get('MINS'),MODELS=b.get('MODELS'),PAL=b.get('PAL'),
+        DYNV=b.get('DYNV'),ENT=b.get('ENT'))
 
 def demo_scene():
     """一份不用任何素材的内置场景：起伏地形 + 草皮 + 一个发光方块。拿来验管路用。"""
@@ -1283,6 +1572,7 @@ def main(argv=None):
     if moderngl is None:raise SystemExit('要 moderngl 5.x：pip install moderngl')
     ctx=moderngl.create_standalone_context(require=430)
     b=load_scene(path);eng=make_engine(ctx,b)
+    for e in (b.get('ENT') or ()):eng.spawn(e['name'])    # 行为包里定义的活体，进场景就先造出来
     c,r=b['camera'],b['render']
     cam=[float(v) for v in c['pos']];yaw=float(c['yaw']);pitch=float(c['pitch'])
     pygame.init()
@@ -1313,6 +1603,7 @@ def main(argv=None):
             pitch+=my*sens                         # pitch 正方向是往下：鼠标往下推就是低头
             if pitch<-1.55:pitch=-1.55             # 别让视线翻过头顶
             elif pitch>1.55:pitch=1.55
+        eng.dyn_tick(dt)                           # 行为包驱动的那批先走一步，再交给 GPU
         eng.render(cam,yaw,pitch,0,0,b['sun'],[],r['ao'],r['skip16'],r['fl'])
         s=pygame.surfarray.make_surface(np.ascontiguousarray(eng.read()[:,::-1,:]))   # GL 行 0 在底部，翻一下
         if s.get_size()!=(W,H):s=pygame.transform.scale(s,(W,H))
