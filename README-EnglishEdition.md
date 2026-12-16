@@ -37,8 +37,15 @@ Features
 
 Layout
 ------
+In the repository
+
+shader/boundlope.glsl   the shader source -- this is the file you edit
+tools/embed_shader.py   splices it into the self-contained copy inside the .py (--check compares only)
+
+Inside the engine file (running that .py is all you need; .glsl is never read at run time)
+
 GPU_CS        the full compute shader (three-level hops, SDF/pyramid, AO, atlas, fog, blending,
-              statistics counters)
+              statistics counters), generated from shader/boundlope.glsl
 _pack_m4      voxel array -> 4^3 block bitmask (bit = lx + 4*ly + 16*lz)
 _sdf_sweep    chamfer 1/sqrt2/sqrt3, two sweeps, distance to the nearest solid cell
               (always underestimates, never overshoots)
@@ -92,7 +99,7 @@ Setting up
 There is nothing to install as a package and nothing to import: this is a program you download
 and run. Two ways to get it, and you install dependencies yourself either way.
 
-Full repository (code + README + requirements + scenes):
+Full repository (code + shader source + README + requirements + scenes):
 
     git clone <repository url> BoundLopeGL
     cd BoundLopeGL
@@ -143,6 +150,36 @@ Any scene folder works, and the window size is optional:
 
 The engine always renders at 480x300 and the window only scales that up, so a larger window costs
 nothing.
+
+
+Editing the shader
+------------------
+The shader source lives in `shader/boundlope.glsl`, a file of its own with GLSL syntax
+highlighting. The `GPU_CS` block inside the engine file is a copy generated from it -- .glsl is
+never read at run time, one .py is still the whole program.
+
+So changing anything about rendering is three lines:
+
+    # 1. edit shader/boundlope.glsl
+    python tools/embed_shader.py BoundLopeGL-release-v1.1.0.py     # 2. splice it into the engine
+    python BoundLopeGL-release-v1.1.0.py scenes/demo               # 3. run
+
+Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
+running the old copy. One command tells you where you stand:
+
+    python tools/embed_shader.py BoundLopeGL-release-v1.1.0.py --check
+
+It compares without writing, exits with code 1 when the two disagree, and prints both line counts
+and SHA-256 hashes.
+
+If you only run the engine and never touch rendering, you can skip this section entirely:
+`shader/` and `tools/` play no part in running it.
+
+The `//@INS_BEGIN@`, `//@DYN_BEGIN@` and `//@MOD_BEGIN@` marker pairs are there for compile-time
+stripping -- leave them alone. When a world has no instances or no dynamic voxels, the engine uses
+them to cut entire blocks out, and the stripped shader is character-for-character identical to a
+version that never had the feature. In .glsl they are ordinary comments and do not affect
+compilation.
 
 
 Using the engine from your own script
@@ -581,6 +618,9 @@ Invariants (read this before touching the shader)
    cell center before using them.
 6. World size and resolution are shader consts. Change them on both sides; the constructor
    validates and fails loudly on a mismatch.
+
+All of these live in `shader/boundlope.glsl`; after editing, run `tools/embed_shader.py` to splice
+it into the .py.
 
 
 Performance

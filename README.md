@@ -30,7 +30,15 @@ BoundLopeGL
 
 目录结构
 --------
-GPU_CS        计算着色器全文（三级跳、SDF/金字塔、AO、图集、雾、混合、统计计数器）
+仓库里
+
+shader/boundlope.glsl   着色器源码，人改的是这一份
+tools/embed_shader.py   把 .glsl 拼回 .py 里那份自包含副本（--check 只比对）
+
+引擎文件里（运行那个 .py 就够，不读上面的 .glsl）
+
+GPU_CS        计算着色器全文（三级跳、SDF/金字塔、AO、图集、雾、混合、统计计数器），
+              由 shader/boundlope.glsl 生成出来的一份副本
 _pack_m4      体素表 → 4³ 块位掩码（bit = lx + 4*ly + 16*lz）
 _sdf_sweep    chamfer 1/√2/√3 两遍扫描，到最近实体的距离（只低估，不高估）
 _sdf_full     全图重算距离场
@@ -80,7 +88,7 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
 ------
 没有"装个包再 import"这条路，这是一个下载下来直接运行的程序。两种拿法，依赖都自己装。
 
-整仓库（代码 + 文档 + requirements + 场景）：
+整仓库（代码 + 着色器源码 + 文档 + requirements + 场景）：
 
     git clone <仓库地址> BoundLopeGL
     cd BoundLopeGL
@@ -129,6 +137,30 @@ pygame-ce 只为开窗口。引擎本身从来不往窗口画（它渲进一张�
     python BoundLopeGL-release-v1.1.0.py scenes/demo 1280 800
 
 引擎固定渲 480×300，窗口只是把它放大，所以窗口开大不花钱。
+
+
+改着色器
+--------
+着色器源码在 `shader/boundlope.glsl`，单独一个文件，带 GLSL 语法高亮。引擎文件里那份 `GPU_CS`
+是它生成出来的副本——运行时不读 .glsl，一个 .py 就是全部。
+
+所以改渲染的流程是三行：
+
+    # 1. 编辑 shader/boundlope.glsl
+    python tools/embed_shader.py BoundLopeGL-release-v1.1.0.py     # 2. 同步进引擎文件
+    python BoundLopeGL-release-v1.1.0.py scenes/demo               # 3. 跑
+
+改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
+
+    python tools/embed_shader.py BoundLopeGL-release-v1.1.0.py --check
+
+它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
+
+只跑引擎、不碰渲染的人不需要这一节：`shader/` 和 `tools/` 都不参与运行。
+
+`//@INS_BEGIN@`、`//@DYN_BEGIN@`、`//@MOD_BEGIN@` 这几对标记是编译期剥离用的，别删——
+没有实例或没有动态体素时，引擎靠它们把整段代码摘掉，摘完的着色器跟没有这个功能时逐字相同。
+它们在 .glsl 里就是普通注释，不影响编译。
 
 
 从自己的脚本里用引擎
@@ -510,6 +542,8 @@ blocks.json：
    格子半径、半对角和 chamfer 误差。
 5. 金字塔粗层存的是下界，还得减掉“当前点到格心”的距离才敢用。
 6. 世界尺寸和分辨率是着色器里的 const，改尺寸必须两边一起改；构造时会校验，不匹配直接报错。
+
+这几条都发生在 `shader/boundlope.glsl` 里，改完跑一次 `tools/embed_shader.py` 同步进 .py。
 
 
 性能

@@ -21,6 +21,8 @@
 
 【这里有什么】
     GPU_CS        计算着色器全文（三级跳、AO、贴图、雾、羊、统计计数器）
+                  这份是由 shader/boundlope.glsl 生成出来的副本：改着色器改那个文件，然后跑
+                  python tools/embed_shader.py 这个文件名 —— 发布出去的是自包含单文件，运行时不读 .glsl
     _pack_m4      4x4x4 一块一个 uint64 位掩码，喂给着色器的 SSBO
     _sdf_sweep    chamfer 1/√2/√3 两遍扫描，算"到最近实体的距离"（只低估不高估）
     _sdf_full     全图重算距离场
@@ -161,8 +163,26 @@ def _sdf_patch(W3D,d,cx,cy,cz,cap=_SDF_CAP):
     d[wx0:wx1,wy0:wy1,wz0:wz1]=sub[wx0-x0:wx1-x0,wy0-y0:wy1-y0,wz0-z0:wz1-z0]
     return d
 
+# 着色器正文在 shader/boundlope.glsl，下面这份是它生成出来的副本：改着色器去改那个文件，然后
+# python tools/embed_shader.py 这个文件名 同步进来。发布出去的是一个自包含的 .py，运行时不读 .glsl。
 GPU_CS='''
 #version 430 core
+// BoundLopeGL -- compute-shader voxel ray tracer
+// Copyright (C) 2026 <ProgrammingCreative>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 // ===== BoundLopeGL ===== 一个像素一条射线，三级跳：16³ 粗盒 → 4³ 块掩码 → 1³ 逐格精算
 layout(local_size_x=8,local_size_y=4) in;      // 8x4=32 像素一个 tile；480/8=60、300/4=75，正好整除
 layout(rgba8,binding=0) uniform image2D img_out;
