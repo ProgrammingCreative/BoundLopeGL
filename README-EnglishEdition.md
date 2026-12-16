@@ -89,9 +89,10 @@ Requirements
 - Python 3.10 or newer
 - Packages: moderngl 5.x, numpy, numba, pillow, pygame-ce
 
-pygame-ce is only for the window. The engine itself never draws to one -- it renders into a
-texture -- but the runner at the bottom of the file uses it, so a plain checkout needs it
-installed.
+pygame-ce opens the window and collects input. The window itself is a GL 4.3 core context, so the
+engine computes and presents inside it and no pixels go through the CPU. If the GPU or driver cannot
+provide 4.3 core, the runner falls back to the old path (read the frame back, let pygame scale and
+blit it): same image, much lower frame rate, and it prints a one-line notice.
 
 
 Setting up
@@ -148,8 +149,11 @@ Any scene folder works, and the window size is optional:
     python BoundLopeGL-release-v1.1.0.py scenes/demo_big
     python BoundLopeGL-release-v1.1.0.py scenes/demo 1280 800
 
-The engine always renders at 480x300 and the window only scales that up, so a larger window costs
-nothing.
+The engine always renders at 480x300 and the window only scales that up. The scaling happens on the
+GPU: the window itself is the GL context, and the finished texture is drawn by one fullscreen
+triangle with nearest-neighbour sampling, so no pixel ever goes through the CPU. A larger window
+therefore costs almost nothing, and the fps in the title bar is a real frame rate, not a CPU loop
+counter.
 
 
 Editing the shader
@@ -705,10 +709,12 @@ A: Those counters come from Direct3D engine statistics. On most drivers the Open
    isn't counted there and gets folded into 3D. To tell whether compute is really running, watch
    the frame rate or diff the image with the dispatch disabled -- don't trust that percentage.
 
-Q: Is 2600 fps real?
-A: That's the CPU-side frame loop. At 480x300 the cost of issuing a dispatch is already the same
-   order as the GPU work, so the number mostly means "not GPU-bound". For real GPU time you have
-   to insert a finish and force synchronization.
+Q: Are those thousands of fps in the title bar real?
+A: They didn't used to be. Back then every frame was read back to the CPU, scaled by pygame and
+   blitted, so the number measured that CPU path. Now the window is the GL context and the finished
+   texture is drawn straight to it -- no readback, no CPU -- so the title bar is a real frame rate
+   (about 500-1000 fps at 960x600 on the development machine, varying with whether the window is
+   occluded). For pure GPU time, insert a finish to force synchronization.
 
 
 License

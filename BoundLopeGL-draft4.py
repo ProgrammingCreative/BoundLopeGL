@@ -1572,6 +1572,26 @@ def demo_scene():
 
 
 # ================= 本地运行入口：这是给人跑的程序，不是拿去 import 的模块 =================
+def _gl_blit(ctx):
+    """把引擎那张 RW×RH 的纹理直接贴到窗口上：一个三角形铺满屏，采样用最近邻，跟原来 pygame 放大一个观感。
+    GL 原点在左下，贴屏也在左下，所以这条路上不需要上下翻。着色器只有这两段，属于显示环节，不进 shader/。"""
+    vs="""#version 430 core
+out vec2 uv;
+void main(){
+    vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));
+    uv=p;
+    gl_Position=vec4(p*2.0-1.0,0.0,1.0);
+}"""
+    fs="""#version 430 core
+in vec2 uv;
+uniform sampler2D src;
+out vec4 o;
+void main(){o=vec4(texture(src,uv).rgb,1.0);}"""
+    prog=ctx.program(vertex_shader=vs,fragment_shader=fs)
+    prog['src']=0
+    return prog,ctx.vertex_array(prog,[])
+
+
 def main(argv=None):
     """python 你下载的那个文件名.py [场景目录] [宽 高] [--frames N]
 
@@ -1590,13 +1610,32 @@ def main(argv=None):
     try:import pygame
     except Exception:raise SystemExit('开窗口要 pygame-ce：pip install pygame-ce')
     if moderngl is None:raise SystemExit('要 moderngl 5.x：pip install moderngl')
-    ctx=moderngl.create_standalone_context(require=430)
-    b=load_scene(path);eng=make_engine(ctx,b)
+    pygame.init()
+    ctx=None;blit=None;vao=None
+    try:                                   # 首选：GL 窗口。渲染上下文直接长在窗口上，画面从显卡到屏幕，CPU 一个像素都不碰
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION,4)
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION,3)
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK,pygame.GL_CONTEXT_PROFILE_CORE)
+        try:pygame.display.gl_set_attribute(pygame.GL_CONTEXT_FORWARD_COMPATIBLE_FLAG,1)
+        except Exception:pass
+        sur=pygame.display.set_mode((W,H),pygame.OPENGL|pygame.DOUBLEBUF)
+        ctx=moderngl.create_context()
+        b=load_scene(path);eng=make_engine(ctx,b)
+        blit,vao=_gl_blit(ctx)
+    except Exception as e:                 # 没有 4.3 core（老显卡/老驱动）就退回原来那套：回读 + pygame 放大
+        print('GL 窗口开不了（%s），退回软件显示：帧率会低不少'%e)
+        if ctx is not None:
+            try:ctx.release()
+            except Exception:pass
+            ctx=None
+        pygame.display.quit();pygame.display.init()
+        sur=pygame.display.set_mode((W,H))
+        ctx=moderngl.create_standalone_context(require=430)
+        b=load_scene(path);eng=make_engine(ctx,b)
     for e in (b.get('ENT') or ()):eng.spawn(e['name'])    # 行为包里定义的活体，进场景就先造出来
     c,r=b['camera'],b['render']
     cam=[float(v) for v in c['pos']];yaw=float(c['yaw']);pitch=float(c['pitch'])
-    pygame.init()
-    sur=pygame.display.set_mode((W,H));pygame.display.set_caption('BoundLopeGL')
+    pygame.display.set_caption('BoundLopeGL')
     pygame.event.set_grab(True);pygame.mouse.set_visible(False)    # 鼠标锁在窗口里、光标藏起来，转头全靠它
     clk=pygame.time.Clock();fps=0.0;n=0
     pygame.mouse.get_rel()                                         # 丢掉开窗前攒下的位移，否则一进场就猛转一下
@@ -1625,9 +1664,14 @@ def main(argv=None):
             elif pitch>1.55:pitch=1.55
         eng.dyn_tick(dt)                           # 行为包驱动的那批先走一步，再交给 GPU
         eng.render(cam,yaw,pitch,0,0,b['sun'],[],r['ao'],r['skip16'],r['fl'])
-        s=pygame.surfarray.make_surface(np.ascontiguousarray(eng.read()[:,::-1,:]))   # GL 行 0 在底部，翻一下
-        if s.get_size()!=(W,H):s=pygame.transform.scale(s,(W,H))
-        sur.blit(s,(0,0));pygame.display.flip()
+        if vao is not None:                        # GL 路：纹理直接贴屏，不回读、不建 Surface、不放大
+            eng.img.use(0)
+            vao.render(moderngl.TRIANGLES,vertices=3)
+        else:                                      # 软件路：读回像素交给 pygame 放大
+            s=pygame.surfarray.make_surface(np.ascontiguousarray(eng.read()[:,::-1,:]))   # GL 行 0 在底部，翻一下
+            if s.get_size()!=(W,H):s=pygame.transform.scale(s,(W,H))
+            sur.blit(s,(0,0))
+        pygame.display.flip()
         fps=fps*0.9+0.1/dt;n+=1
         pygame.display.set_caption('BoundLopeGL  %.0f fps  %s'%(fps,path))
         if frames is not None and n>=frames:return
