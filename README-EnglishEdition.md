@@ -122,13 +122,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-release-v1.1.0.py scenes/demo    # that is the release file name
+    python BoundLopeGL-release-v1.2.0.py scenes/demo    # that is the release file name
     python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-release-v1.1.0.py
+    BoundLopeGL-release-v1.2.0.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -146,8 +146,8 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-release-v1.1.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.1.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.2.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.2.0.py scenes/demo 1280 800
 
 The engine always renders at 480x300 and the window only scales that up. The scaling happens on the
 GPU: the window itself is the GL context, and the finished texture is drawn by one fullscreen
@@ -165,13 +165,13 @@ never read at run time, one .py is still the whole program.
 So changing anything about rendering is three lines:
 
     # 1. edit shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.1.0.py     # 2. splice it into the engine
-    python BoundLopeGL-release-v1.1.0.py scenes/demo               # 3. run
+    python tools/embed_shader.py BoundLopeGL-release-v1.2.0.py     # 2. splice it into the engine
+    python BoundLopeGL-release-v1.2.0.py scenes/demo               # 3. run
 
 Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
 running the old copy. One command tells you where you stand:
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.1.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.2.0.py --check
 
 It compares without writing, exits with code 1 when the two disagree, and prints both line counts
 and SHA-256 hashes.
@@ -192,7 +192,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.1.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.2.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -246,7 +246,9 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
 spawn(name, pos=None, rot=None, motion=None, spin=None) -> index
     Creates one dynamic instance and returns its handle (an index into s.ents). name is an entity
     from the behavior pack or, failing that, a look name directly. pos is a float cell position
-    (the bbox origin); rot is rounded down to a multiple of 90; motion overrides the behavior
+    (the bbox origin). rot is either one number (angle around the vertical axis, degrees) or
+    [yaw, pitch, roll] Euler angles in degrees: yaw on a multiple of 90 with pitch and roll at 0
+    uses the prebaked voxels, any other angle uses free rotation. motion overrides the behavior
     pack's motion for this instance only. Raises past 32 instances.
 
 dyn_tick(dt)
@@ -254,6 +256,7 @@ dyn_tick(dt)
 
 dyn_set(index, pos=None, rot=None)
     Places one instance by hand, bypassing the behavior pack (this is the hook for your own AI).
+    rot works like spawn's: one number (vertical axis) or [yaw, pitch, roll], all in degrees.
 
 dyn_clear()
     Drops every dynamic instance.
@@ -452,7 +455,10 @@ appearance.json:
               longest edge, i.e. exactly one cell
     tint      [r, g, b] multiplied over the whole model; accepts both 0..255 and 0..1
     palette   {"palette index": [r, g, b, a]} recolors individual entries -- reskinning
-    rots      which orientations to bake for this look; all four by default, [0] saves three bakes
+    rots      which orientations to bake for this look (multiples of 90 only); all four by
+              default. Free rotation at any angle (including pitch/roll) uses the 0-degree voxels
+              plus a per-frame rotation matrix, so 0 must stay in rots (it does by default);
+              [0] alone saves three bakes
 
 One look takes one palette row: several colorways of the same .vox cost one upload of the voxels.
 
@@ -465,10 +471,12 @@ behavior.json:
 
     look      must exist in the resource pack; a mismatch raises at load time, not at render time
     spawn     initial position in floating-point cell coordinates -- the bbox origin
-    facing    initial orientation, a multiple of 90 (anything else is rounded down to 90)
+    facing    initial orientation: one number (angle around the vertical axis, degrees) or
+              [yaw, pitch, roll] Euler angles in degrees
     motion    one of the built-in motions below
-    spin      degrees per second, but it only lands on 90-degree steps (45 = a quarter turn
-              every two seconds)
+    spin      angular velocity in degrees per second: one number spins continuously around the
+              vertical axis, [wy, wp, wr] sets the rate for each axis; continuous angle, no 90-
+              degree stepping
 
 There are exactly four motions:
 
@@ -511,7 +519,11 @@ Rules, all checked at load or call time:
       data, so its edges look slightly flatter than a block of the same shape
     - a wrong name, or a look that did not bake that orientation, is simply skipped: one instance
       missing instead of a broken frame
-    - orientation stays at multiples of 90 degrees, the same limit static instances have
+    - dynamic orientation is unrestricted: yaw on a multiple of 90 with pitch/roll at 0 uses the
+      Python-prebaked voxels; every other angle uses free rotation (the world AABB comes from
+      |M| * half-extent, the ray is transformed around the model centre into model space and runs
+      the same local DDA, with one 3x3 matrix uploaded per instance per frame). Static instances
+      are still limited to multiples of 90 degrees
 
 Cost (480x300, Intel Arc 140T, paired alternating measurement, pure GPU time with a finish):
 
@@ -522,6 +534,10 @@ Cost (480x300, Intel Arc 140T, paired alternating measurement, pure GPU time wit
 Each instance adds one bbox slab test plus a local DDA capped at 96 steps, and only for the pixels
 it actually covers. With no dynamic instances the branch is not compiled into the shader at all
 (pixel-identical to the version without the feature, measured 0 difference).
+Free rotation (45 degrees) costs the same as a prebaked 0-degree instance: paired alternating
+measurements give a 45/0 time ratio of about 1.0 (within +-3% for 1, 3 and 32 instances), and
+with no dynamic instances the shader compiled for this version is byte-for-byte identical to the
+previous one.
 
 
 Scenes (data, not code)
@@ -677,8 +693,9 @@ the worst case.
 Limitations
 -----------
 - Terrain is axis-aligned blocks only: sizes can be any float, but orientation is always axis
-  aligned. Other shapes come from .vox instances, and those are limited to multiples of 90
-  degrees (no free rotation, no non-uniform scaling, no translucency inside a model)
+  aligned. Other shapes come from .vox instances. Dynamic instances rotate freely on any axis
+  (yaw/pitch/roll); static instances stay limited to multiples of 90 degrees. Neither supports
+  non-uniform scaling or translucency inside a model
 - No CSG: two pieces of geometry just intersect, there is no boolean operator, and instances are
   not even allowed to overlap each other
 - World size is fixed at 128x96x128 and resolution at 480x300, both as shader consts
@@ -687,8 +704,9 @@ Limitations
   the ray terminates at 0.95
 - Hard shadows only (face orientation x light value x AO); no soft shadows
 - Dynamic instances are capped at 32, entirely opaque, and get neither AO nor shadow casting; the
-  built-in motions are only stand still, bob, orbit and 90-degree spin. For anything else, compute
-  the position yourself and call dyn_set
+  built-in motions are only stand still, bob, orbit and spin. Spin is continuous (around the
+  vertical axis or per-axis angular velocity). For anything else, compute the position yourself
+  and call dyn_set
 - Dynamic voxels do not enter the geometric acceleration structures with the world, so they can
   pass through blocks; collision and pathfinding are yours to write
 

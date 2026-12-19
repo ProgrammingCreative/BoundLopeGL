@@ -43,14 +43,16 @@
 代码都没有。一个实例就是包围盒 + 一段局部体素 DDA，擦过包围盒就一步落到出口，不逐格回退。
 世界里没有实例时编的是 _strip() 剥掉实例分支的那一份着色器，纯地形场景跟没这功能时一样快。
 
-动态实例：位置每帧给，可以是小数（半格也成），朝向只会停在 90° 的整数倍。长相来自资源包
+动态实例：位置每帧给，可以是小数（半格也成），朝向可以是任意轴：yaw/pitch/roll 三个连续角（度），
+CPU 每帧算 3×3 旋转矩阵交给着色器，着色器把射线绕模型中心转进模型空间再跑局部 DDA；朝向恰好
+落在 90° 整数倍（pitch/roll 为 0）时自动 snap 到预烘朝向，走零旋转的老路。长相来自资源包
 （resource_pack/appearance.json：模型 + k + tint + 调色板覆盖，一个 look 占一行调色板，同一个模型
 换配色不用重传体素），动作来自行为包（behavior_pack/behavior.json：spawn + motion + spin）。
 渲染上是"羊"的骨架：开射线先把每个实例的包围盒扫一遍，顺手把局部体素 DDA 走完，拿到精确命中时刻
 和颜色；主循环里只有一句 if，三个跳跃开关一行都不用改。整条分支在编译期可剥离，没有动态实例时零成本。
 
 【怎么用】
-    python BoundLopeGL-release-v1.1.0.py scenes/demo                # 直接开窗口跑，要 pygame-ce
+    python BoundLopeGL-release-v1.2.0.py scenes/demo                # 直接开窗口跑，要 pygame-ce
     eng=BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE)   # ctx 要 require=430
     eng.sync(W3D,LIGHT,BLIGHT,MACRO)                              # 只在世界真变了才调
     eng.render((cx,cy,cz),yaw,pitch,OX,OZ,LD,sheep,AO_ON,SKIP16,FL)
@@ -207,7 +209,8 @@ uniform sampler2D  u_mins;       // 实例表，每实例 4 个纹素：(包围�
 uniform int u_insn;              // 实例个数，0 就直接绕开整条实例分支
 //@INS_END@
 //@DYN_BEGIN@
-uniform sampler2D u_dins;        // 动态实例表，每实例 3 个纹素：(原点xyz,k) (z偏移,调色板行,x边长,y边长) (z边长,0,0,0)
+uniform sampler2D u_dins;        // 动态实例表，每实例 6 个纹素：(AABB最小角xyz,k) (AABB边长xyz,z偏移) (调色板行,模型原边长xyz)
+                                 // 后三个 = 世界→模型旋转矩阵 R（行主序 9 个数）+ 自由旋转标志（F.y）
 uniform int u_dn;                // 动态实例个数，0 就整段不编
 //@DYN_END@
 //@MOD_BEGIN@
@@ -312,6 +315,7 @@ void main(){
     float tdy=(d.y!=0.0)?abs(1.0/d.y):1e30;
     float tdz=(d.z!=0.0)?abs(1.0/d.z):1e30;
     float tdx16=tdx*16.0,tdy16=tdy*16.0,tdz16=tdz*16.0;
+    int bx1=(d.x>0.0)?1:0,by1=(d.y>0.0)?1:0,bz1=(d.z>0.0)?1:0;   // 预存正方向偏移，省掉每步重算三元表达式
 
     float tsh=1e30;
     vec3 shc=vec3(0.0);
@@ -367,17 +371,26 @@ void main(){
     }
 
 //@DYN_BEGIN@
-    /* ===== 动态实例：跟羊一个骨架——开射线时先把每个实例的包围盒扫一遍，命中时刻和颜色一次算准 ===== */
+    /* ===== 动态实例：跟羊一个骨架——开射线时先把每个实例的包围盒扫一遍，命中时刻和颜色一次算准 =====
+       标志 0：朝向是 90° 整数倍，CPU 已预烘，R=单位阵，走老路（跟无旋转版逐像素相同）。
+       标志 1：任意轴。世界 AABB 由 CPU 按 |M|·半边长算好（最大胀 √3 倍），先打盒；进了盒把射线
+       绕模型中心转进模型空间，局部 DDA 跟老路一模一样。刚体旋转不改长度，t 仍是世界 t。 */
     float dvt=1e30;                  // 动态实例命中时刻（别叫 tdy：那是上面 DDA 的 y 轴步长）
     vec3 dcol=vec3(0.0);
     int dface=0;
+    int dfree=0;                     // 赢的那个实例是不是自由旋转
+    vec3 dnorm=vec3(0.0);            // 自由旋转的世界法线：命中时转好，光照直接用
     for(int i=0;i<u_dn;i++){
-        vec4 A=texelFetch(u_dins,ivec2(3*i+0,0),0);
-        vec4 B=texelFetch(u_dins,ivec2(3*i+1,0),0);
-        vec4 C=texelFetch(u_dins,ivec2(3*i+2,0),0);
+        vec4 A=texelFetch(u_dins,ivec2(6*i+0,0),0);
+        vec4 B=texelFetch(u_dins,ivec2(6*i+1,0),0);
+        vec4 C=texelFetch(u_dins,ivec2(6*i+2,0),0);
+        vec4 D=texelFetch(u_dins,ivec2(6*i+3,0),0);
+        vec4 E=texelFetch(u_dins,ivec2(6*i+4,0),0);
+        vec4 F=texelFetch(u_dins,ivec2(6*i+5,0),0);
         vec3 O=A.xyz;float vk=A.w;
-        int zo=int(B.x),pw=int(B.y);
-        vec3 Eb=vec3(B.z,B.w,C.x);
+        vec3 Eb=B.xyz;int zo=int(B.w);
+        int pw=int(C.x);vec3 Sz=C.yzw;
+        int fr=int(F.y);
         float tan_=-1e30,taf=1e30,tbn=-1e30,tbf=1e30,tcn=-1e30,tcf=1e30;
         if(d.x!=0.0){float a=(O.x-ex)/d.x,c=(O.x+Eb.x-ex)/d.x;tan_=min(a,c);taf=max(a,c);}
         if(d.y!=0.0){float a=(O.y-ey)/d.y,c=(O.y+Eb.y-ey)/d.y;tbn=min(a,c);tbf=max(a,c);}
@@ -385,10 +398,29 @@ void main(){
         float tn=max(max(tan_,tbn),tcn),tf=min(min(taf,tbf),tcf);
         if(!(tf>tn+1e-6)||tf<=0.0)continue;                 // 这条射线根本不进这个实例的包围盒
         float tcur=(tn>0.0)?tn:0.0;                          // 相机在盒子里就从 0 开始走
-        vec3 vp=(vec3(ex,ey,ez)-O)*vk,vd=d*vk;
+        vec3 vp,vd;
+        mat3 Rm=mat3(1.0);
+        if(fr==0){
+            vp=(vec3(ex,ey,ez)-O)*vk;vd=d*vk;
+        }else{
+            vec3 rel=vec3(ex,ey,ez)-(O+Eb*0.5);              // 绕模型中心转：AABB 中心就是旋转中心
+            // mat3 构造按列填：R 的三列 = (R00,R10,R20),(R01,R11,R21),(R02,R12,R22)
+            Rm=mat3(vec3(D.x,D.w,E.z),vec3(D.y,E.x,E.w),vec3(D.z,E.y,F.x));
+            vp=(Rm*rel+Sz*0.5)*vk;vd=(Rm*d)*vk;
+        }
+        int mx=int(Sz.x*vk+0.5),my=int(Sz.y*vk+0.5),mz=int(Sz.z*vk+0.5);
+        if(fr!=0){
+            // 旋转后世界 AABB 比模型盒大：射线进 AABB 的点往往还在模型盒外，
+            // 直接起步会第一步就出界。这里在模型空间再夹一次 slab，把起步 t 推到真正进模型盒的时刻
+            float mn2=0.0,mf2=1e30;
+            if(vd.x!=0.0){float a=(0.0-vp.x)/vd.x,c=(float(mx)-vp.x)/vd.x;mn2=max(mn2,min(a,c));mf2=min(mf2,max(a,c));}
+            if(vd.y!=0.0){float a=(0.0-vp.y)/vd.y,c=(float(my)-vp.y)/vd.y;mn2=max(mn2,min(a,c));mf2=min(mf2,max(a,c));}
+            if(vd.z!=0.0){float a=(0.0-vp.z)/vd.z,c=(float(mz)-vp.z)/vd.z;mn2=max(mn2,min(a,c));mf2=min(mf2,max(a,c));}
+            if(!(mf2>mn2+1e-6)||mf2<=0.0)continue;
+            tcur=max(tcur,mn2);
+        }
         vec3 pp=vp+(tcur+1e-5)*vd;
         int lx=int(floor(pp.x)),ly=int(floor(pp.y)),lz=int(floor(pp.z));
-        int mx=int(Eb.x*vk+0.5),my=int(Eb.y*vk+0.5),mz=int(Eb.z*vk+0.5);
         int slx=(vd.x>0.0)?1:-1,sly=(vd.y>0.0)?1:-1,slz=(vd.z>0.0)?1:-1;
         float sx=(vd.x!=0.0)?1.0/abs(vd.x):1e30;
         float sy=(vd.y!=0.0)?1.0/abs(vd.y):1e30;
@@ -410,7 +442,11 @@ void main(){
                 if(th>=-1e29&&th<dvt){
                     uvec4 pc=texelFetch(u_pal,ivec2(int(cid),pw),0);
                     dcol=vec3(float(pc.r),float(pc.g),float(pc.b));
-                    dvt=th;dface=fa;
+                    dvt=th;dface=fa;dfree=fr;
+                    if(fr!=0){                               // 模型空间面法线转回世界：n_world = Rᵀ·n_local
+                        vec3 nl=vec3((fa==0)?-float(slx):0.0,(fa==1)?-float(sly):0.0,(fa==2)?-float(slz):0.0);
+                        dnorm=transpose(Rm)*nl;
+                    }
                 }
                 break;
             }
@@ -430,32 +466,31 @@ void main(){
     float t1x=1e30,t1y=1e30,t1z=1e30;
     if(u_skip!=0){
         g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
-        int b16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
-        int b16y=(g16y+((d.y>0.0)?1:0))<<4;
-        int b16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
-        if(d.x!=0.0)t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;
-        if(d.y!=0.0)t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;
-        if(d.z!=0.0)t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;
+        int b16x=u_off.x+((g16x+bx1)<<4);
+        int b16y=(g16y+by1)<<4;
+        int b16z=u_off.y+((g16z+bz1)<<4);
+        if(d.x!=0.0)t1x=abs(float(ix+bx1)-x0)*tdx;
+        if(d.y!=0.0)t1y=abs(float(iy+by1)-y0)*tdy;
+        if(d.z!=0.0)t1z=abs(float(iz+bz1)-z0)*tdz;
         if(d.x!=0.0)t16x=abs(float(b16x)-x0)*tdx;
         if(d.y!=0.0)t16y=abs(float(b16y)-y0)*tdy;
         if(d.z!=0.0)t16z=abs(float(b16z)-z0)*tdz;
         e16=ray_box(ix,iy,iz);
     }else{
-        if(d.x!=0.0)t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;
-        if(d.y!=0.0)t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;
-        if(d.z!=0.0)t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;
+        if(d.x!=0.0)t1x=abs(float(ix+bx1)-x0)*tdx;
+        if(d.y!=0.0)t1y=abs(float(iy+by1)-y0)*tdy;
+        if(d.z!=0.0)t1z=abs(float(iz+bz1)-z0)*tdz;
     }
 
     int g4x=(ix-u_off.x)>>2,g4y=iy>>2,g4z=(iz-u_off.y)>>2;   // B：4³ 块跳跃，维护到下一块边界的时刻
     float t4x=1e30,t4y=1e30,t4z=1e30;
-    if(d.x!=0.0)t4x=abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-x0)*tdx;
-    if(d.y!=0.0)t4y=abs(float((g4y+((d.y>0.0)?1:0))<<2)-y0)*tdy;
-    if(d.z!=0.0)t4z=abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-z0)*tdz;
+    if(d.x!=0.0)t4x=abs(float(u_off.x+((g4x+bx1)<<2))-x0)*tdx;
+    if(d.y!=0.0)t4y=abs(float((g4y+by1)<<2)-y0)*tdy;
+    if(d.z!=0.0)t4z=abs(float(u_off.y+((g4z+bz1)<<2))-z0)*tdz;
 
     float acc_r=0.0,acc_g=0.0,acc_b=0.0,acc_a=0.0;
     float tmin=80.0;
     float tcell=0.0;
-    vec3 pin=vec3(x0,y0,z0);
     int face=0;
     int cg4=-1;uvec2 cm4=uvec2(0u,0u);
     int steps=0;
@@ -464,9 +499,11 @@ void main(){
 
     for(int it=0;it<128;it++){
         steps=it+1;
-        int cqx=ix-u_off.x,cqy=iy,cqz=iz-u_off.y;      // 步进前先取当前块掩码，B 分支要用
-        int qi0=((cqx>>2)*24+(cqy>>2))*32+(cqz>>2);
-        if(qi0!=cg4){cg4=qi0;cm4=block_mask(cqx>>2,cqy>>2,cqz>>2);}
+        if(cg4<0){                                     // 只有跨块/跳跃后掩码才作废重取；同一块内的单格步进不再每步重算 qi0
+            int cqx=ix-u_off.x,cqy=iy,cqz=iz-u_off.y;
+            cg4=((cqx>>2)*24+(cqy>>2))*32+(cqz>>2);
+            cm4=block_mask(cqx>>2,cqy>>2,cqz>>2);
+        }
         if(u_skip!=0&&e16){
             float tj=t16x;
             if(t16y<tj)tj=t16y;
@@ -492,21 +529,21 @@ void main(){
             if(face<0)face=0;
             ix=int(floor(bx));iy=int(floor(by));iz=int(floor(bz));
             g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
-            if(d.x!=0.0)t1x=tj+abs(float(ix+((d.x>0.0)?1:0))-bx)*tdx;
-            if(d.y!=0.0)t1y=tj+abs(float(iy+((d.y>0.0)?1:0))-by)*tdy;
-            if(d.z!=0.0)t1z=tj+abs(float(iz+((d.z>0.0)?1:0))-bz)*tdz;
-            int nb16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
-            int nb16y=(g16y+((d.y>0.0)?1:0))<<4;
-            int nb16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
+            if(d.x!=0.0)t1x=tj+abs(float(ix+bx1)-bx)*tdx;
+            if(d.y!=0.0)t1y=tj+abs(float(iy+by1)-by)*tdy;
+            if(d.z!=0.0)t1z=tj+abs(float(iz+bz1)-bz)*tdz;
+            int nb16x=u_off.x+((g16x+bx1)<<4);
+            int nb16y=(g16y+by1)<<4;
+            int nb16z=u_off.y+((g16z+bz1)<<4);
             if(d.x!=0.0)t16x=tj+abs(float(nb16x)-bx)*tdx;
             if(d.y!=0.0)t16y=tj+abs(float(nb16y)-by)*tdy;
             if(d.z!=0.0)t16z=tj+abs(float(nb16z)-bz)*tdz;
             e16=ray_box(ix,iy,iz);
             g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
-            if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx)*tdx;
-            if(d.y!=0.0)t4y=tj+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by)*tdy;
-            if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz)*tdz;
-            tcell=tj;pin=vec3(bx,by,bz);
+            if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+bx1)<<2))-bx)*tdx;
+            if(d.y!=0.0)t4y=tj+abs(float((g4y+by1)<<2)-by)*tdy;
+            if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+bz1)<<2))-bz)*tdz;
+            tcell=tj;cg4=-1;
         }else if(cg4>=0&&(cm4.x|cm4.y)==0u){      // B：整个 4³ 块全空，一步跨到块外，省掉中间 3 次逐格
             float tj=t4x;
             if(t4y<tj)tj=t4y;
@@ -514,18 +551,18 @@ void main(){
             if(tj>FARFOG)break;
             float bx=x0+tj*d.x,by=y0+tj*d.y,bz=z0+tj*d.z;
             face=-1;
-            int nbx=u_off.x+((g4x+((d.x>0.0)?1:0))<<2),nby=(g4y+((d.y>0.0)?1:0))<<2,nbz=u_off.y+((g4z+((d.z>0.0)?1:0))<<2);
+            int nbx=u_off.x+((g4x+bx1)<<2),nby=(g4y+by1)<<2,nbz=u_off.y+((g4z+bz1)<<2);
             if(t4x<=tj+1e-5){face=0;ix=(d.x>0.0)?nbx:(nbx-1);bx=float(nbx);}else{ix=int(floor(bx));}   // 跨越轴走整数边界，浮点+1e-4 会推不过去→原地死跳
             if(t4y<=tj+1e-5){if(face<0)face=1;iy=(d.y>0.0)?nby:(nby-1);by=float(nby);}else{iy=int(floor(by));}
             if(t4z<=tj+1e-5){if(face<0)face=2;iz=(d.z>0.0)?nbz:(nbz-1);bz=float(nbz);}else{iz=int(floor(bz));}
-            if(d.x!=0.0)t1x=tj+abs(float(ix+((d.x>0.0)?1:0))-bx)*tdx;
-            if(d.y!=0.0)t1y=tj+abs(float(iy+((d.y>0.0)?1:0))-by)*tdy;
-            if(d.z!=0.0)t1z=tj+abs(float(iz+((d.z>0.0)?1:0))-bz)*tdz;
+            if(d.x!=0.0)t1x=tj+abs(float(ix+bx1)-bx)*tdx;
+            if(d.y!=0.0)t1y=tj+abs(float(iy+by1)-by)*tdy;
+            if(d.z!=0.0)t1z=tj+abs(float(iz+bz1)-bz)*tdz;
             g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
-            if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx)*tdx;
-            if(d.y!=0.0)t4y=tj+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by)*tdy;
-            if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz)*tdz;
-            tcell=tj;pin=vec3(bx,by,bz);        }else{
+            if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+bx1)<<2))-bx)*tdx;
+            if(d.y!=0.0)t4y=tj+abs(float((g4y+by1)<<2)-by)*tdy;
+            if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+bz1)<<2))-bz)*tdz;
+            tcell=tj;cg4=-1;        }else{
             bool jumped=false;   // C/D 跳完不再步进：落地那一格必须自己送去底部判定，否则每次跳都漏掉一格
             if(u_pyron!=0){                      // D：金字塔。粗层存保守下界，还要减掉"当前点到格心"的距离才安全
                 vec3 pp=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
@@ -546,32 +583,32 @@ void main(){
                     if(nx2>=u_off.x&&nx2<u_off.x+WX&&ny2>=0&&ny2<WY&&nz2>=u_off.y&&nz2<u_off.y+WZ){
                         if(nx2!=ix||ny2!=iy||nz2!=iz){
                         ix=nx2;iy=ny2;iz=nz2;
-                        if(d.x!=0.0)t1x=tn+abs(float(ix+((d.x>0.0)?1:0))-bx2)*tdx;
-                        if(d.y!=0.0)t1y=tn+abs(float(iy+((d.y>0.0)?1:0))-by2)*tdy;
-                        if(d.z!=0.0)t1z=tn+abs(float(iz+((d.z>0.0)?1:0))-bz2)*tdz;
+                        if(d.x!=0.0)t1x=tn+abs(float(ix+bx1)-bx2)*tdx;
+                        if(d.y!=0.0)t1y=tn+abs(float(iy+by1)-by2)*tdy;
+                        if(d.z!=0.0)t1z=tn+abs(float(iz+bz1)-bz2)*tdz;
                         g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
-                        if(d.x!=0.0)t4x=tn+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx2)*tdx;
-                        if(d.y!=0.0)t4y=tn+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by2)*tdy;
-                        if(d.z!=0.0)t4z=tn+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz2)*tdz;
+                        if(d.x!=0.0)t4x=tn+abs(float(u_off.x+((g4x+bx1)<<2))-bx2)*tdx;
+                        if(d.y!=0.0)t4y=tn+abs(float((g4y+by1)<<2)-by2)*tdy;
+                        if(d.z!=0.0)t4z=tn+abs(float(u_off.y+((g4z+bz1)<<2))-bz2)*tdz;
                         if(u_skip!=0){
                             g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
-                            int nb16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
-                            int nb16y=(g16y+((d.y>0.0)?1:0))<<4;
-                            int nb16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
+                            int nb16x=u_off.x+((g16x+bx1)<<4);
+                            int nb16y=(g16y+by1)<<4;
+                            int nb16z=u_off.y+((g16z+bz1)<<4);
                             if(d.x!=0.0)t16x=tn+abs(float(nb16x)-bx2)*tdx;
                             if(d.y!=0.0)t16y=tn+abs(float(nb16y)-by2)*tdy;
                             if(d.z!=0.0)t16z=tn+abs(float(nb16z)-bz2)*tdz;
                             e16=ray_box(ix,iy,iz);
                         }
                         if(u_stat!=0)atomicAdd(stat[5],1u);
-                        if(d.x!=0.0)t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;   // t1 改从相机原点算，跟逐格路径同一个公式，浮点上才不会有微差
-                        if(d.y!=0.0)t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;
-                        if(d.z!=0.0)t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;
+                        if(d.x!=0.0)t1x=abs(float(ix+bx1)-x0)*tdx;   // t1 改从相机原点算，跟逐格路径同一个公式，浮点上才不会有微差
+                        if(d.y!=0.0)t1y=abs(float(iy+by1)-y0)*tdy;
+                        if(d.z!=0.0)t1z=abs(float(iz+bz1)-z0)*tdz;
                         int fa=-1;float tc=-1e30;                            // 落地格的入口面：各轴出口减一格
                         if(d.x!=0.0){tc=t1x-tdx;fa=0;}
                         if(d.y!=0.0&&t1y-tdy>tc){tc=t1y-tdy;fa=1;}
                         if(d.z!=0.0&&t1z-tdz>tc){tc=t1z-tdz;fa=2;}
-                        tcell=tc;face=fa;pin=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
+                        tcell=tc;face=fa;
                         cg4=-1;jumped=true;                  // 掩码作废，直接落到下面判这一格是实心还是空
                         }
                     }
@@ -587,58 +624,63 @@ void main(){
                     if(nx2>=u_off.x&&nx2<u_off.x+WX&&ny2>=0&&ny2<WY&&nz2>=u_off.y&&nz2<u_off.y+WZ){
                         if(nx2!=ix||ny2!=iy||nz2!=iz){   // 落在同一格＝没前进，必须交回逐格步进，不然原地跳到步数上限（就是那些天空色小点）
                         ix=nx2;iy=ny2;iz=nz2;    // 跳完把各路边界时刻全部重算，跟 SKIP16 落地一个套路
-                        if(d.x!=0.0)t1x=tn+abs(float(ix+((d.x>0.0)?1:0))-bx2)*tdx;
-                        if(d.y!=0.0)t1y=tn+abs(float(iy+((d.y>0.0)?1:0))-by2)*tdy;
-                        if(d.z!=0.0)t1z=tn+abs(float(iz+((d.z>0.0)?1:0))-bz2)*tdz;
+                        if(d.x!=0.0)t1x=tn+abs(float(ix+bx1)-bx2)*tdx;
+                        if(d.y!=0.0)t1y=tn+abs(float(iy+by1)-by2)*tdy;
+                        if(d.z!=0.0)t1z=tn+abs(float(iz+bz1)-bz2)*tdz;
                         g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
-                        if(d.x!=0.0)t4x=tn+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx2)*tdx;
-                        if(d.y!=0.0)t4y=tn+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by2)*tdy;
-                        if(d.z!=0.0)t4z=tn+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz2)*tdz;
+                        if(d.x!=0.0)t4x=tn+abs(float(u_off.x+((g4x+bx1)<<2))-bx2)*tdx;
+                        if(d.y!=0.0)t4y=tn+abs(float((g4y+by1)<<2)-by2)*tdy;
+                        if(d.z!=0.0)t4z=tn+abs(float(u_off.y+((g4z+bz1)<<2))-bz2)*tdz;
                         if(u_skip!=0){
                             g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
-                            int nb16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
-                            int nb16y=(g16y+((d.y>0.0)?1:0))<<4;
-                            int nb16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
+                            int nb16x=u_off.x+((g16x+bx1)<<4);
+                            int nb16y=(g16y+by1)<<4;
+                            int nb16z=u_off.y+((g16z+bz1)<<4);
                             if(d.x!=0.0)t16x=tn+abs(float(nb16x)-bx2)*tdx;
                             if(d.y!=0.0)t16y=tn+abs(float(nb16y)-by2)*tdy;
                             if(d.z!=0.0)t16z=tn+abs(float(nb16z)-bz2)*tdz;
                             e16=ray_box(ix,iy,iz);
                         }
-                        if(d.x!=0.0)t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;   // t1 改从相机原点算，跟逐格路径同一个公式，浮点上才不会有微差
-                        if(d.y!=0.0)t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;
-                        if(d.z!=0.0)t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;
+                        if(d.x!=0.0)t1x=abs(float(ix+bx1)-x0)*tdx;   // t1 改从相机原点算，跟逐格路径同一个公式，浮点上才不会有微差
+                        if(d.y!=0.0)t1y=abs(float(iy+by1)-y0)*tdy;
+                        if(d.z!=0.0)t1z=abs(float(iz+bz1)-z0)*tdz;
                         int fa=-1;float tc=-1e30;                            // 落地格的入口面：各轴出口减一格
                         if(d.x!=0.0){tc=t1x-tdx;fa=0;}
                         if(d.y!=0.0&&t1y-tdy>tc){tc=t1y-tdy;fa=1;}
                         if(d.z!=0.0&&t1z-tdz>tc){tc=t1z-tdz;fa=2;}
-                        tcell=tc;face=fa;pin=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
+                        tcell=tc;face=fa;
                         cg4=-1;jumped=true;                  // 掩码作废，直接落到下面判这一格是实心还是空
                         }
                     }
                 }
-            }            if(!jumped){   if(t1x<t1y){
-                if(t1x<t1z){ix+=stx;t1x=abs(float(ix+((d.x>0.0)?1:0))-x0)*tdx;face=0;}
-                else{iz+=stz;t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;face=2;}
-            }else{
-                if(t1y<t1z){iy+=sty;t1y=abs(float(iy+((d.y>0.0)?1:0))-y0)*tdy;face=1;}
-                else{iz+=stz;t1z=abs(float(iz+((d.z>0.0)?1:0))-z0)*tdz;face=2;}
-            }
-            if(t1x>FARFOG&&t1y>FARFOG&&t1z>FARFOG)break;
-            if(((ix-u_off.x)>>2)!=g4x){g4x=(ix-u_off.x)>>2;t4x=abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-x0)*tdx;}   // g4 跟 u_skip 解耦：关掉 16 跳时 B 也得靠它，不然 t4 是过期值
-            if((iy>>2)!=g4y){g4y=iy>>2;t4y=abs(float((g4y+((d.y>0.0)?1:0))<<2)-y0)*tdy;}
-            if(((iz-u_off.y)>>2)!=g4z){g4z=(iz-u_off.y)>>2;t4z=abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-z0)*tdz;}
-            if(u_skip!=0){
-                bool ch=false;
-                if(((ix-u_off.x)>>4)!=g16x){g16x=(ix-u_off.x)>>4;t16x=abs(float(u_off.x+((g16x+((d.x>0.0)?1:0))<<4))-x0)*tdx;ch=true;}
-                if((iy>>4)!=g16y){g16y=iy>>4;t16y=abs(float((g16y+((d.y>0.0)?1:0))<<4)-y0)*tdy;ch=true;}
-                if(((iz-u_off.y)>>4)!=g16z){g16z=(iz-u_off.y)>>4;t16z=abs(float(u_off.y+((g16z+((d.z>0.0)?1:0))<<4))-z0)*tdz;ch=true;}
+            }            if(!jumped){
+                int axs;
+                if(t1x<t1y){
+                    if(t1x<t1z){ix+=stx;t1x=abs(float(ix+bx1)-x0)*tdx;axs=0;}
+                    else{iz+=stz;t1z=abs(float(iz+bz1)-z0)*tdz;axs=2;}
+                }else{
+                    if(t1y<t1z){iy+=sty;t1y=abs(float(iy+by1)-y0)*tdy;axs=1;}
+                    else{iz+=stz;t1z=abs(float(iz+bz1)-z0)*tdz;axs=2;}
+                }
+                face=axs;
+                if(min(min(t1x,t1y),t1z)>FARFOG)break;
+                bool ch=false;                          // 只有刚走的那根轴可能跨 4³/16³ 边界，另外两根不用查
+                if(axs==0){
+                    if(((ix-u_off.x)>>2)!=g4x){g4x=(ix-u_off.x)>>2;t4x=abs(float(u_off.x+((g4x+bx1)<<2))-x0)*tdx;cg4=-1;}   // g4 跟 u_skip 解耦：关掉 16 跳时 B 也得靠它，不然 t4 是过期值
+                    if(u_skip!=0&&((ix-u_off.x)>>4)!=g16x){g16x=(ix-u_off.x)>>4;t16x=abs(float(u_off.x+((g16x+bx1)<<4))-x0)*tdx;ch=true;}
+                }else if(axs==1){
+                    if((iy>>2)!=g4y){g4y=iy>>2;t4y=abs(float((g4y+by1)<<2)-y0)*tdy;cg4=-1;}
+                    if(u_skip!=0&&(iy>>4)!=g16y){g16y=iy>>4;t16y=abs(float((g16y+by1)<<4)-y0)*tdy;ch=true;}
+                }else{
+                    if(((iz-u_off.y)>>2)!=g4z){g4z=(iz-u_off.y)>>2;t4z=abs(float(u_off.y+((g4z+bz1)<<2))-z0)*tdz;cg4=-1;}
+                    if(u_skip!=0&&((iz-u_off.y)>>4)!=g16z){g16z=(iz-u_off.y)>>4;t16z=abs(float(u_off.y+((g16z+bz1)<<4))-z0)*tdz;ch=true;}
+                }
                 if(ch&&ray_box(ix,iy,iz))continue;
+                if(face==0)tcell=t1x-tdx;
+                else if(face==1)tcell=t1y-tdy;
+                else tcell=t1z-tdz;
             }
-            if(face==0)tcell=t1x-tdx;
-            else if(face==1)tcell=t1y-tdy;
-            else tcell=t1z-tdz;
-            pin=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
-        }}
+        }
 
 
         bool sh_ok=(tsh<1e29&&tcell>tsh);
@@ -653,10 +695,13 @@ void main(){
 
 //@DYN_BEGIN@
         if(dvt<1e29&&tcell>dvt){          // 动态实例赢了：命中时刻和颜色预扫时就算准了，这里只补光照和雾
-            int dnx=(dface==0)?-stx:0,dny=(dface==1)?-sty:0,dnz=(dface==2)?-stz:0;
-            float br=0.45+0.55*max(0.0,float(dnx)*u_ld.x+float(dny)*u_ld.y+float(dnz)*u_ld.z);
+            float ndx,ndy,ndz;
+            if(dfree==0){                // 90° 预烘：跟原来逐字相同的整数面法线
+                ndx=float((dface==0)?-stx:0);ndy=float((dface==1)?-sty:0);ndz=float((dface==2)?-stz:0);
+            }else{ndx=dnorm.x;ndy=dnorm.y;ndz=dnorm.z;}
+            float br=0.45+0.55*max(0.0,ndx*u_ld.x+ndy*u_ld.y+ndz*u_ld.z);
             vec3 hp=vec3(x0,y0,z0)+dvt*d;
-            int ox=int(floor(hp.x+float(dnx)*0.5)),oy=int(floor(hp.y+float(dny)*0.5)),oz=int(floor(hp.z+float(dnz)*0.5));
+            int ox=int(floor(hp.x+ndx*0.5)),oy=int(floor(hp.y+ndy*0.5)),oz=int(floor(hp.z+ndz*0.5));
             float sky=15.0,blk=0.0;
             if(ox>=u_off.x&&ox<u_off.x+WX&&oy>=0&&oy<WY&&oz>=u_off.y&&oz<u_off.y+WZ){
                 sky=float(texelFetch(u_light,ivec3(oz-u_off.y,oy,ox-u_off.x),0).r);
@@ -676,7 +721,7 @@ void main(){
 //@DYN_END@
 
         int qx=ix-u_off.x,qy=iy,qz=iz-u_off.y;
-        if(qy<0||qy>=WY||qx<0||qx>=WX||qz<0||qz>=WZ)continue;
+        if(qy<0||qy>=WY||qx<0||qx>=WX||qz<0||qz>=WZ){cg4=-1;continue;}
         int qi=((qx>>2)*24+(qy>>2))*32+(qz>>2);
         if(qi!=cg4){cg4=qi;cm4=block_mask(qx>>2,qy>>2,qz>>2);}    // 块掩码先查 LDS
         int qb=(qx&3)+4*(qy&3)+16*(qz&3);
@@ -749,24 +794,24 @@ void main(){
                 float bx=x0+tj*d.x,by=y0+tj*d.y,bz=z0+tj*d.z;
                 face=-1;
                 ix=int(floor(bx));iy=int(floor(by));iz=int(floor(bz));
-                if(d.x!=0.0)t1x=tj+abs(float(ix+((d.x>0.0)?1:0))-bx)*tdx;
-                if(d.y!=0.0)t1y=tj+abs(float(iy+((d.y>0.0)?1:0))-by)*tdy;
-                if(d.z!=0.0)t1z=tj+abs(float(iz+((d.z>0.0)?1:0))-bz)*tdz;
+                if(d.x!=0.0)t1x=tj+abs(float(ix+bx1)-bx)*tdx;
+                if(d.y!=0.0)t1y=tj+abs(float(iy+by1)-by)*tdy;
+                if(d.z!=0.0)t1z=tj+abs(float(iz+bz1)-bz)*tdz;
                 g4x=(ix-u_off.x)>>2;g4y=iy>>2;g4z=(iz-u_off.y)>>2;
-                if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+((d.x>0.0)?1:0))<<2))-bx)*tdx;
-                if(d.y!=0.0)t4y=tj+abs(float((g4y+((d.y>0.0)?1:0))<<2)-by)*tdy;
-                if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+((d.z>0.0)?1:0))<<2))-bz)*tdz;
+                if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+bx1)<<2))-bx)*tdx;
+                if(d.y!=0.0)t4y=tj+abs(float((g4y+by1)<<2)-by)*tdy;
+                if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+bz1)<<2))-bz)*tdz;
                 if(u_skip!=0){
                     g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
-                    int nb16x=u_off.x+((g16x+((d.x>0.0)?1:0))<<4);
-                    int nb16y=(g16y+((d.y>0.0)?1:0))<<4;
-                    int nb16z=u_off.y+((g16z+((d.z>0.0)?1:0))<<4);
+                    int nb16x=u_off.x+((g16x+bx1)<<4);
+                    int nb16y=(g16y+by1)<<4;
+                    int nb16z=u_off.y+((g16z+bz1)<<4);
                     if(d.x!=0.0)t16x=tj+abs(float(nb16x)-bx)*tdx;
                     if(d.y!=0.0)t16y=tj+abs(float(nb16y)-by)*tdy;
                     if(d.z!=0.0)t16z=tj+abs(float(nb16z)-bz)*tdz;
                     e16=ray_box(ix,iy,iz);
                 }
-                tcell=tj;pin=vec3(bx,by,bz);cg4=-1;
+                tcell=tj;cg4=-1;
                 continue;
             }
         }else
@@ -934,9 +979,9 @@ class BoundLopeGL:
         s.models=ctx.texture3d((s.modn.shape[2],s.modn.shape[1],s.modn.shape[0]),1,s.modn,dtype='u1')   # 模型沿 z 堆叠
         s.paln=np.zeros((1,256,4),np.uint8) if PAL is None else np.ascontiguousarray(PAL,dtype=np.uint8)
         s.pal=ctx.texture((256,s.paln.shape[0]),4,s.paln,dtype='u1')
-        s.dynmax=32                                          # 一帧最多 32 个动态实例：表才 1.5KB
-        s.dynbuf=np.zeros((3*s.dynmax,4),np.float32)          # 每实例 3 个纹素，宽度就是 96
-        s.dins=ctx.texture((3*s.dynmax,1),4,s.dynbuf,dtype='f4')
+        s.dynmax=32                                          # 一帧最多 32 个动态实例：表才 3KB
+        s.dynbuf=np.zeros((6*s.dynmax,4),np.float32)          # 每实例 6 个纹素（AABB+k / AABB边长+z偏移 / 调色板行+模型边长 / 旋转矩阵3个），宽度 192
+        s.dins=ctx.texture((6*s.dynmax,1),4,s.dynbuf,dtype='f4')
         s.ents=[];s.beh={}                                   # 活着的动态实例；行为包里定义的模板
         s.t=0.0
         for e in (ENT or []):s.beh[e.get('name')]=e
@@ -1026,15 +1071,36 @@ class BoundLopeGL:
                 else:look=e[0];pos=e[1:4];rot=(e[4] if len(e)>4 else 0)
                 v=s.dynv.get(look)
                 if not v or pos is None:continue        # 名字写错就当没这个实例：少画一个，别整帧炸
-                t=v.get((int(rot)//90)%4*90)
-                if t is None:continue                  # 这个 look 只烘了部分朝向，缺的那档就不画
-                zo,pw,kk,sx,sy,sz=t
-                buf[3*n+0]=(float(pos[0]),float(pos[1]),float(pos[2]),kk)
-                buf[3*n+1]=(zo,pw,sx,sy)
-                buf[3*n+2]=(sz,0.0,0.0,0.0)
+                ry,rp,rr=_rot_parse(rot)
+                px,py,pz=float(pos[0]),float(pos[1]),float(pos[2])
+                if abs(rp)<1e-9 and abs(rr)<1e-9 and abs(ry/90.0-round(ry/90.0))<1e-9:
+                    t=v.get(int(round(ry/90.0))%4*90)   # 恰好 90° 整数倍：snap 到预烘朝向，走老路，逐像素不变
+                    if t is None:continue              # 这个 look 只烘了部分朝向，缺的那档就不画
+                    zo,pw,kk,sx,sy,sz=t
+                    buf[6*n+0]=(px,py,pz,kk)
+                    buf[6*n+1]=(sx,sy,sz,zo)
+                    buf[6*n+2]=(pw,sx,sy,sz)
+                    buf[6*n+3]=(1.0,0.0,0.0,0.0)       # R=单位阵，标志 0
+                    buf[6*n+4]=(1.0,0.0,0.0,0.0)
+                    buf[6*n+5]=(1.0,0.0,0.0,0.0)
+                else:
+                    t=v.get(0)                          # 任意轴：用 0° 那份烘好的体素，旋转交给着色器
+                    if t is None:continue              # look 没烘 0° 朝向就画不了自由旋转
+                    zo,pw,kk,sx,sy,sz=t
+                    m=_rot_mat(ry,rp,rr)
+                    hx,hy,hz=sx*0.5,sy*0.5,sz*0.5
+                    ax=abs(m[0])*hx+abs(m[1])*hy+abs(m[2])*hz   # 旋转后 AABB 半边长 = |M|·半边长（精确）
+                    ay=abs(m[3])*hx+abs(m[4])*hy+abs(m[5])*hz
+                    az=abs(m[6])*hx+abs(m[7])*hy+abs(m[8])*hz
+                    buf[6*n+0]=(px+hx-ax,py+hy-ay,pz+hz-az,kk)  # pos 仍是"不转时的最小角"，绕模型自身中心转
+                    buf[6*n+1]=(2.0*ax,2.0*ay,2.0*az,zo)
+                    buf[6*n+2]=(pw,sx,sy,sz)
+                    buf[6*n+3]=(m[0],m[3],m[6],m[1])   # 存 R=Mᵀ（世界→模型），行主序
+                    buf[6*n+4]=(m[4],m[7],m[2],m[5])
+                    buf[6*n+5]=(m[8],1.0,0.0,0.0)      # 标志 1
                 n+=1
             s.dn=n
-            s.dins.write(buf.tobytes())               # 1.5KB，每帧整块重写比算脏区省事
+            s.dins.write(buf.tobytes())               # 3KB，每帧整块重写比算脏区省事
             _uni(p,'u_dn',n)
         if s.nins or n:
             s.iid.use(11);s.mins.use(12);s.models.use(13);s.pal.use(14)   # 没实例就不占纹理单元，省掉绑定
@@ -1069,17 +1135,17 @@ class BoundLopeGL:
             raise ValueError('没有这个动态实例 %r：行为包里没定义，资源包里也没有同名 look'%name)
         p=pos if pos is not None else d.get('spawn')
         p=[float(v) for v in (p or (WX/2.0,WY/2.0,WZ/2.0))]
-        r=int(rot if rot is not None else d.get('facing',0))
-        r=(r//90)%4*90
+        r=_rot_parse(rot if rot is not None else d.get('facing',0))
         m=motion if motion is not None else (d.get('motion') or {'type':'static'})
-        sp=float(spin if spin is not None else d.get('spin',0.0))
-        e={'look':look,'pos':list(p),'home':list(p),'rot':r,'rot0':r,
+        sp=_rot_parse(spin if spin is not None else d.get('spin',0.0))
+        e={'look':look,'pos':list(p),'home':list(p),'rot':list(r),'rot0':list(r),
            'motion':dict(m),'spin':sp,'t0':s.t}
         s.ents.append(e)
         return len(s.ents)-1
 
     def dyn_tick(s,dt):
-        """按行为包往前走一步。只改 CPU 上几十个浮点数，位置可以是小数，朝向只会停在 90° 的整数倍。"""
+        """按行为包往前走一步。只改 CPU 上几十个浮点数：位置可以是小数，朝向也是连续的角度。
+        spin 一个数 = 绕竖轴每秒多少度；[wy,wp,wr] = 三个轴各自的角速度（度/秒），任意轴连续转。"""
         s.t+=float(dt)
         for e in s.ents:
             m=e['motion'];tp=(m.get('type') or 'static');tt=s.t-e['t0'];h=e['home'];p=e['pos']
@@ -1089,15 +1155,18 @@ class BoundLopeGL:
                 c=m.get('center') or h;rr=float(m.get('radius',4.0))
                 a=math.radians(float(m.get('phase',0.0))+float(m.get('speed',60.0))*tt)
                 p[0]=float(c[0])+rr*math.cos(a);p[1]=float(c[1])+float(m.get('dy',0.0));p[2]=float(c[2])+rr*math.sin(a)
-            if e['spin']:
-                e['rot']=(e['rot0']+int(tt*e['spin']/90.0+1e-6)*90)%360     # 只能是 90 的台阶，见 README；加 1e-6 免得 60 帧累加出 2.9999
+            sp=e['spin']
+            if sp[0] or sp[1] or sp[2]:
+                for j in range(3):
+                    if sp[j]:e['rot'][j]=(e['rot0'][j]+tt*sp[j])%360.0
 
     def dyn_set(s,i,pos=None,rot=None):
-        """手动改一个实例：绕过行为包自己推算位置/朝向（你自己写 AI 就靠这个）。"""
+        """手动改一个实例：绕过行为包自己推算位置/朝向（你自己写 AI 就靠这个）。
+        rot 一个数 = 绕竖轴；[yaw,pitch,roll] = 任意轴，单位都是度。"""
         e=s.ents[int(i)]
         if pos is not None:
             p=[float(v) for v in pos];e['pos']=p;e['home']=list(p)
-        if rot is not None:e['rot']=(int(rot)//90)%4*90;e['rot0']=e['rot']
+        if rot is not None:e['rot']=_rot_parse(rot);e['rot0']=list(e['rot'])
 
     def dyn_clear(s):
         s.ents.clear()
@@ -1282,6 +1351,27 @@ def load_vox(path):
 def _yaw90(a,k):                        # 绕竖轴转 90*k 度：在 Python 里转好再上传，比在着色器里转可靠得多
     return np.ascontiguousarray(np.rot90(a,k,axes=(0,2)))
 
+def _rot_parse(r):
+    """rot/spin 都认两种写法：一个数 = 绕竖轴的角度（老写法，兼容）；[yaw,pitch,roll] = 三个欧拉角（度）。
+    任意朝向都能用这三个角表示。返回三个浮点数。"""
+    if r is None:return [0.0,0.0,0.0]
+    if isinstance(r,(int,float)):return [float(r),0.0,0.0]
+    v=[float(x) for x in r]
+    if len(v)!=3:raise ValueError('rot/spin 要么一个数（绕竖轴），要么三个数 [yaw,pitch,roll]')
+    return v
+
+def _rot_mat(y,p,r):
+    """欧拉角（度）→ 3x3 旋转矩阵，行主序 9 个浮点。顺序 Ry(yaw)·Rx(pitch)·Rz(roll)。
+    符号约定跟 _yaw90 的预烘一致（+90° 时局部 +x 转到世界 +z），所以 89.9° 的自由旋转跟 90° 的
+    预烘看起来是连续的。矩阵每帧每实例在 CPU 算一次，着色器只做乘加，不算三角函数。"""
+    cy,sy=math.cos(math.radians(y)),math.sin(math.radians(y))
+    cp,sp=math.cos(math.radians(p)),math.sin(math.radians(p))
+    cr,sr=math.cos(math.radians(r)),math.sin(math.radians(r))
+    # Ry=[[cy,0,-sy],[0,1,0],[sy,0,cy]]  Rx=[[1,0,0],[0,cp,-sp],[0,sp,cp]]  Rz=[[cr,-sr,0],[sr,cr,0],[0,0,1]]
+    return (cy*cr-sy*sp*sr, -cy*sr-sy*sp*cr, -sy*cp,
+            cp*sr,           cp*cr,          -sp,
+            sy*cr+cy*sp*sr, -sy*sr+cy*sp*cr,  cy*cp)
+
 def _pal_variant(pal,tint=None,ovr=None):
     """按一个 look 改调色板：先守好 0 号（空格），再覆盖个别索引，最后整体乘 tint。返回新的 (256,4)。"""
     p=np.array(pal,copy=True)
@@ -1309,6 +1399,8 @@ def build_instances(W3D,models,insts,base='.',dyn=None):
               动态：位置每帧从行为包/render(dyn=) 来，四个朝向先烘好。
               model 可以是 models 表里的键，也可以是与 base 相对的 .vox 路径（资源包自带模型就写路径）。
               一个 look 占一行调色板：同一个模型想换配色，多写一个 look 就行，体素只存一份。
+              朝向：90° 整数倍用预烘的体素（快、跟老版逐像素相同）；任意角度（含俯仰/翻滚）用 0°
+              那份体素 + 每帧上传旋转矩阵，所以 rots 里要留 0°（默认就带）。
     静态实例之间、静态实例与地形之间都不许占同一格，加载时就报错——不把重叠留到运行时去比最小 t。
     动态实例不进世界网格，所以不挡光、不进距离场，也不受这些限制。"""
     W3D=np.asarray(W3D)
@@ -1365,7 +1457,7 @@ def build_instances(W3D,models,insts,base='.',dyn=None):
     MOD=np.zeros((D,MY,MX),np.uint8);z=0
     for v in order:                                     # 所有模型沿 z 堆进一张 3D 纹理，实例表里记 z 偏移
         g=var[v][0];gx,gy,gz=g.shape
-        MOD[z:z+gz,:gy,:gx]=g
+        MOD[z:z+gz,:gy,:gx]=g.transpose(2,1,0)   # MOD 铺成 (z 堆叠, y, x)：必须把 g 的 (x,y,z) 转置成 (z,y,x)，按位置硬塞会把 x/z 弄反
         var[v][2]=z;z+=gz
     PAL=np.stack(pals) if pals else np.zeros((1,256,4),np.uint8)
     n=len(use);T=np.zeros((4*n,4),np.float32)

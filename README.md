@@ -111,13 +111,13 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-release-v1.1.0.py scenes/demo    # 发行版就叫这个
+    python BoundLopeGL-release-v1.2.0.py scenes/demo    # 发行版就叫这个
     python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-release-v1.1.0.py
+    BoundLopeGL-release-v1.2.0.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -134,8 +134,8 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-release-v1.1.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.1.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.2.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.2.0.py scenes/demo 1280 800
 
 引擎固定渲 480×300，窗口只是把它放大。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的
 那张纹理直接被一个铺满屏的三角形贴上去（最近邻采样），CPU 一个像素都不碰。所以窗口开大几乎不花钱，
@@ -150,12 +150,12 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 所以改渲染的流程是三行：
 
     # 1. 编辑 shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.1.0.py     # 2. 同步进引擎文件
-    python BoundLopeGL-release-v1.1.0.py scenes/demo               # 3. 跑
+    python tools/embed_shader.py BoundLopeGL-release-v1.2.0.py     # 2. 同步进引擎文件
+    python BoundLopeGL-release-v1.2.0.py scenes/demo               # 3. 跑
 
 改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.1.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.2.0.py --check
 
 它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
 
@@ -172,7 +172,7 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.1.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.2.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -220,14 +220,16 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
 
 spawn(name, pos=None, rot=None, motion=None, spin=None) → 下标
     造一个动态实例，返回句柄（就是 s.ents 的下标）。name 可以是行为包里的实体名，也可以是
-    资源包里的 look 名。pos 是浮点格坐标（包围盒原点），rot 往下取整到 90 的倍数，motion 只
-    覆盖这一个实例的动作。超过 32 个直接报错。
+    资源包里的 look 名。pos 是浮点格坐标（包围盒原点）。rot 可以是一个数（绕竖轴的角度，度）
+    或 [yaw, pitch, roll] 三个欧拉角（度）：yaw 为 90 的整数倍且 pitch、roll 为 0 时走预烘
+    体素，其它任意角度走自由旋转。motion 只覆盖这一个实例的动作。超过 32 个直接报错。
 
 dyn_tick(dt)
     按各自的 motion 把这个实例推进 dt 秒。纯 CPU，几十个浮点数。
 
 dyn_set(index, pos=None, rot=None)
-    手动摆一个实例，绕过行为包——自己写 AI 就接这里。
+    手动摆一个实例，绕过行为包——自己写 AI 就接这里。rot 同 spawn：一个数（绕竖轴）或
+    [yaw, pitch, roll]，单位都是度。
 
 dyn_clear()
     清掉所有动态实例。
@@ -394,7 +396,9 @@ appearance.json：
     k         每格切几刀，跟静态实例一个意思；不写就是模型最长边（正好塞满一格）
     tint      [r, g, b] 整体乘上去，0..255 和 0..1 都认
     palette   {"调色板索引": [r, g, b, a]} 改单个颜色，换皮肤用
-    rots      这个 look 要烘哪几个朝向，默认 0/90/180/270 全烘；只用一档就写 [0]，省三次烘焙
+    rots      这个 look 要烘哪几个朝向（只认 90 的整数倍），默认 0/90/180/270 全烘；
+              任意角度（含 pitch/roll）的自由旋转用 0° 那份体素 + 每帧上传旋转矩阵，
+              所以 rots 里必须留 0（默认就带）；只用一档就写 [0]，省三次烘焙
 
 一个 look 占调色板一行：同一个 .vox 用 tint 或 palette 出好几套配色，体素只上传一次。
 
@@ -407,9 +411,10 @@ behavior.json：
 
     look      必须在资源包里存在，对不上在加载时就报错，不留到运行时
     spawn     初始位置，浮点格坐标，指的是包围盒原点
-    facing    初始朝向，90 的整数倍（不是就往下取整到 90）
+    facing    初始朝向：一个数 = 绕竖轴的角度（度），或 [yaw, pitch, roll] 三个欧拉角（度）
     motion    内置动作，见下
-    spin      每秒转多少度，但只停在 90° 的台阶上（45 就是每 2 秒跳 90°）
+    spin      角速度（度每秒）：一个数 = 绕竖轴连续转，或 [wy, wp, wr] = 三个轴各自的角速度；
+              连续角度，不走 90° 台阶
 
 motion 只有四种：
 
@@ -444,7 +449,9 @@ motion 只有四种：
     - 它不挡光、不投影、不进距离场和 16³ 粗盒，因为那些表是启动时算的
     - 它也不吃 AO：角点 AO 是预计算进贴图的，动态实例没有对应数据，边缘会比同形状的方块略平
     - dyn 表里名字写错、或者那个 look 没烘这个朝向，就当没有这个实例：少画一个，不整帧炸
-    - 朝向只收 90° 的整数倍，和静态实例同一条限制
+    - 动态实例朝向任意：yaw 是 90 的整数倍且 pitch/roll 为 0 时走 Python 预烘体素；其余角度
+      走自由旋转（世界包围盒按 |M|·半边长算，射线绕模型中心转进模型空间跑同一套局部 DDA，
+      每帧每实例上传一个 3×3 矩阵）。静态实例仍然只收 90° 的整数倍
 
 代价（480×300，Intel Arc 140T，配对交替测量，插了 finish 的纯 GPU 时间）：
 
@@ -454,6 +461,8 @@ motion 只有四种：
 
 每个实例多一次包围盒 slab 求交加一段最多 96 步的局部 DDA，而且只影响它自己盖住的那几列像素。
 没有动态实例时这段分支根本不编进着色器（跟没有这个功能逐像素一致，实测 0 差异）。
+自由旋转（45°）与预烘 0° 的开销相同：配对交替实测 45°/0° 时间比约 1.0（1、3、32 个实例都在
+±3% 内），没有动态实例时新版与上一版编译出的着色器逐字节相同。
 
 
 场景（数据，不是代码）
@@ -590,15 +599,16 @@ SDF 这类跳跃在纯体素场景里几乎不赚，因为方块几何本身是�
 
 局限
 ----
-- 地形只有轴对齐方块：方块尺寸可以是任意浮点，但方向永远轴对齐；想要别的形状就上 .vox 实例，
-  而实例的朝向只到 90° 的整数倍（不能任意角旋转、不能非均匀缩放、不能在模型内部做半透明混合）
+- 地形只有轴对齐方块：方块尺寸可以是任意浮点，但方向永远轴对齐；想要别的形状就上 .vox 实例。
+  动态实例能任意轴旋转（yaw/pitch/roll），静态实例的朝向只到 90° 的整数倍；两者都不能非均匀
+  缩放、不能在模型内部做半透明混合
 - 没有 CSG：两块几何相交就是相交，不做布尔运算，实例之间连重叠都不许
 - 世界尺寸固定 128×96×128，分辨率固定 480×300，都是着色器 const
 - 没有视锥/tile 剔除，每帧全屏像素全量重算
 - 透明面靠 alpha 累积，能叠的层数有限，累积到 0.95 就收束
 - 只有硬阴影（面朝向 × 光照值 × AO），没有软阴影
 - 动态实例最多 32 个，整块不透明，不吃 AO、不挡光不投影；内置动作只有站着、上下摆、绕圈、
-  90° 台阶自转四种，要别的走位得自己算位置然后 dyn_set
+  自转四种，自转是连续的（绕竖轴或任意轴角速度），要别的走位得自己算位置然后 dyn_set
 - 动态体素不会跟着世界一起进几何加速结构，所以它可以穿过方块，碰撞、寻路这些得自己写
 
 
