@@ -148,8 +148,11 @@ Any scene folder works, and the window size is optional:
 
     python BoundLopeGL-release-v1.2.1.py scenes/demo_big
     python BoundLopeGL-release-v1.2.1.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.2.1.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
 
-The engine always renders at 480x300 and the window only scales that up. The scaling happens on the
+By default the engine renders at 480x300 and the window only scales that up. To change the render
+resolution pass `--res W H` (W must be divisible by 8, H by 4, e.g. `--res 960 600`); the focal
+length is recomputed from the horizontal FOV for the new width, so the framing stays the same. The scaling happens on the
 GPU: the window itself is the GL context, and the finished texture is drawn by one fullscreen
 triangle with nearest-neighbour sampling, so no pixel ever goes through the CPU. A larger window
 therefore costs almost nothing, and the fps in the title bar is a real frame rate, not a CPU loop
@@ -636,8 +639,10 @@ Invariants (read this before touching the shader)
    and the chamfer error.
 5. Coarse pyramid levels store a lower bound; subtract the distance from the current point to the
    cell center before using them.
-6. World size and resolution are shader consts. Change them on both sides; the constructor
-   validates and fails loudly on a mismatch.
+6. World size (128x96x128) is a hard-coded shader const and is validated by the constructor.
+   Render resolution defaults to 480x300 and can be overridden per engine via `rw=`/`rh=` or
+   from the command line with `--res W H` (the engine substitutes the `const int` line before
+   compiling; W must be divisible by 8 and H by 4, otherwise it fails loudly).
 
 All of these live in `shader/boundlope.glsl`; after editing, run `tools/embed_shader.py` to splice
 it into the .py.
@@ -698,7 +703,7 @@ Limitations
   non-uniform scaling or translucency inside a model
 - No CSG: two pieces of geometry just intersect, there is no boolean operator, and instances are
   not even allowed to overlap each other
-- World size is fixed at 128x96x128 and resolution at 480x300, both as shader consts
+- World size is fixed at 128x96x128; render resolution defaults to 480x300 and can be changed with `--res W H` or constructor args `rw=`/`rh=` (W divisible by 8, H by 4)
 - No frustum or tile culling; every pixel is recomputed every frame
 - Blended faces rely on alpha accumulation, so only a limited number of layers stack up before
   the ray terminates at 0.95

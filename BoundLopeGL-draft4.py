@@ -59,8 +59,9 @@ CPU 每帧算 3×3 旋转矩阵交给着色器，着色器把射线绕模型中�
     eng.spawn('滚球');eng.dyn_tick(dt);eng.render(...)              # 动态实例：按行为包动
     eng.img                                                        # 输出纹理，直接拿去放大/后处理
 
-尺寸是写死的：世界 128x96x128、渲染 480x300，着色器里 const 定义，改尺寸要两边一起改，
-__init__ 会先检查世界尺寸对不对，不对直接报错，免得默默画歪。
+世界尺寸是写死的 128x96x128，着色器里 const 定义；渲染分辨率默认 480x300，可以按实例改：
+BoundLopeGL(...,rw=,rh=) 或命令行 --res RW RH（宽须整除 8、高须整除 4，引擎会把着色器里那行
+const int 换成对应值）。__init__ 会先检查世界尺寸和分辨率对不对，不对直接报错，免得默默画歪。
 """
 import math
 import numpy as np
@@ -76,7 +77,7 @@ except Exception:
     moderngl=None
 
 WX,WY,WZ=128,96,128        # 世界尺寸（格），跟  VIEW_C*CHUNK / WY 一致
-RW,RH=480,300              # 渲染分辨率：480/8=60、300/4=75，正好整除工作组
+RW,RH=480,300              # 默认渲染分辨率（宽要整除 8、高要整除 4）；可用 --res 或 BoundLopeGL(rw=,rh=) 改
 FARFOG=80.0                # 最远命中距离，alpha 通道存 tmin/FARFOG，宿主解码时乘 80 回来
 
 def _pack_m4(W3D):      # 4x4x4 一块一个 uint64 位掩码：bit=lx+4*ly+16*lz，bit0 放第一个格子
@@ -933,8 +934,10 @@ def _strip(src,tag):    # 把 //@<tag>_BEGIN@ ... //@<tag>_END@ 整段删掉：�
         src=src[:a]+src[b+len(e0):]
     return src
 
-def _build_src(ins,dyn):    # 按需要哪几块功能拼着色器：没实例时编出来的代码跟没这功能时逐字相同
+def _build_src(ins,dyn,rw=RW,rh=RH):    # 按需要哪几块功能拼着色器：没实例时编出来的代码跟没这功能时逐字相同
     src=GPU_CS
+    if int(rw)!=RW or int(rh)!=RH:          # 实例级渲染分辨率：只换 const 那一行，其余着色器源码不动
+        src=src.replace('const int RW=%d,RH=%d,'%(RW,RH),'const int RW=%d,RH=%d,'%(int(rw),int(rh)))
     if not ins:src=_strip(src,'INS')
     if not dyn:src=_strip(src,'DYN')
     if not (ins or dyn):src=_strip(src,'MOD')      # 模型纹理/调色板只有这两条路用得上
@@ -950,15 +953,17 @@ class BoundLopeGL:
     """兔跳引擎。ctx 是已建好的 moderngl 上下文（require=430）。"""
 
     def __init__(s,ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE,sdf=True,pyr=False,skip16=True,stat=False,BID=None,BTAB=None,IID=None,MINS=None,MODELS=None,PAL=None,
-                 DYNV=None,ENT=None):
+                 DYNV=None,ENT=None,rw=None,rh=None):
         if W3D.shape!=(WX,WY,WZ):raise ValueError('世界尺寸得是 %r，着色器里的 WX/WY/WZ 是 const 写死的'%((WX,WY,WZ),))
+        s.rw=int(rw) if rw is not None else RW;s.rh=int(rh) if rh is not None else RH      # 渲染分辨率：默认 480x300，可按实例覆盖
+        if s.rw<8 or s.rh<4 or s.rw%8 or s.rh%4:raise ValueError('渲染分辨率 %dx%d 不合法：宽要能被 8 整除、高要能被 4 整除（工作组 8x4）'%(s.rw,s.rh))
         s.ctx=ctx
         s.sdf_on=bool(sdf);s.pyr_on=bool(pyr) and s.sdf_on     # 金字塔依赖距离场，没场就没层
         s.skip16=bool(skip16);s.stat=bool(stat)
         s.ins_on=IID is not None and bool(np.asarray(IID).size) and int(np.asarray(IID).max())>0   # 有实例才编实例分支
         s.dynv=DYNV or {}                                     # look → {朝向: (z偏移,调色板行,k,三轴世界尺寸)}
         s.dyn_on=bool(s.dynv)                                 # 没有 look 就整段动态分支都不编
-        s.prog=ctx.compute_shader(_build_src(s.ins_on,s.dyn_on))
+        s.prog=ctx.compute_shader(_build_src(s.ins_on,s.dyn_on,s.rw,s.rh))
         s.tex=ctx.texture_array((16,16,TEXS.shape[0]),4,
             np.ascontiguousarray(np.concatenate((TEXS,TEXA[...,None]),axis=3),dtype='u1'),dtype='u1')
         s.sface=ctx.texture((16,16),4,
@@ -1002,17 +1007,17 @@ class BoundLopeGL:
         s.buf_stat.bind_to_storage_buffer(2)
         s._statn=0;s._statdone=False
         for t in (s.tex,s.sface,s.w3d,s.bid,s.btab,s.iid,s.mins,s.models,s.pal,s.dins,s.light,s.blight,s.sdftex,s.pyr4tex,s.pyr16tex):t.filter=(moderngl.NEAREST,moderngl.NEAREST)
-        s.img=ctx.texture((RW,RH),4)             # 输出：rgb=颜色 a=tmin/FARFOG。不能同时当 fbo 附件又当 image 写
+        s.img=ctx.texture((s.rw,s.rh),4)          # 输出：rgb=颜色 a=tmin/FARFOG。不能同时当 fbo 附件又当 image 写
         s.img.filter=(moderngl.NEAREST,moderngl.NEAREST)
         _uni(s.prog,'u_w3d',0);_uni(s.prog,'u_light',1);_uni(s.prog,'u_blight',2);_uni(s.prog,'u_macro',3)
         _uni(s.prog,'u_tex',4);_uni(s.prog,'u_sface',5);_uni(s.prog,'u_sdf',6);_uni(s.prog,'u_pyr4',7);_uni(s.prog,'u_pyr16',8);_uni(s.prog,'u_bid',9);_uni(s.prog,'u_btab',10)
         _uni(s.prog,'u_iid',11);_uni(s.prog,'u_mins',12);_uni(s.prog,'u_models',13);_uni(s.prog,'u_pal',14);_uni(s.prog,'u_insn',s.nins)
         _uni(s.prog,'u_dins',15);_uni(s.prog,'u_dn',0)
         s.sheepbuf=np.zeros((32,4),dtype='f4')
-        s.raw=np.empty(RH*RW*4,dtype=np.uint8)   # read_into 的落点，复用不重新分配
-        s.raw4=s.raw.reshape(RH,RW,4)
-        s.out=np.empty((RW,RH,3),dtype=np.uint8)
-        s.dep=np.empty((RW,RH),dtype=np.float32)
+        s.raw=np.empty(s.rh*s.rw*4,dtype=np.uint8)      # read_into 的落点，复用不重新分配
+        s.raw4=s.raw.reshape(s.rh,s.rw,4)
+        s.out=np.empty((s.rw,s.rh,3),dtype=np.uint8)
+        s.dep=np.empty((s.rw,s.rh),dtype=np.float32)
         s.sync(W3D,LIGHT,BLIGHT,MACRO,BID,BTAB)      # 建好就把世界灌进去：块掩码 m4 全是 0 的话一帧也命中不了，别指望外面一定先调 sync
 
     def sync(s,W3D,LIGHT,BLIGHT,MACRO,BID=None,BTAB=None,IID=None):     # 只在世界真变了才调；纹理已是 (z,y,x) 布局，零转置直接写
@@ -1119,8 +1124,8 @@ class BoundLopeGL:
             shx,shy,shz,shyaw=sheep[i]
             s.sheepbuf[i]=(shx,shy,shz,shyaw)
         p['u_sh'].write(s.sheepbuf.tobytes())
-        s.img.bind_to_image(0,read=False,write=True)      # 8x4 一个 tile，整屏 60x75 组
-        p.run(RW//8,RH//4,1)
+        s.img.bind_to_image(0,read=False,write=True)      # 8x4 一个 tile，整屏 rw/8 x rh/4 组
+        p.run(s.rw//8,s.rh//4,1)
         s.ctx.memory_barrier()                            # 后面当纹理采样时，写必须已经落地
         s.img.bind_to_image(0,read=True,write=False)
 
@@ -1171,7 +1176,7 @@ class BoundLopeGL:
     def dyn_clear(s):
         s.ents.clear()
 
-    def read(s):                            # 取回像素：out 是 (RW,RH,3)，dep 是每像素命中距离
+    def read(s):                            # 取回像素：out 是 (rw,rh,3)，dep 是每像素命中距离
         s.img.read_into(s.raw)              # 注意 GL 原点在左下，行 0 是画面底部
         np.copyto(s.out,s.raw4[:,:,:3].transpose(1,0,2))
         s.dep[:]=s.raw4[:,:,3].T
@@ -1603,7 +1608,7 @@ def load_world(spec,base='.'):
     if src:raise ValueError('不认识的世界文件：%s（只支持 .npy / 图片高度图）'%src)
     return _gen_world(spec)
 
-def _assemble(base,cfg,blocks=None):
+def _assemble(base,cfg,blocks=None,rw=None):
     TEXS,TEXA,S_FACE,emis,names=load_atlas(base,blocks if blocks is not None else cfg.get('blocks'))
     W3D=load_world(cfg.get('world') or {},base)
     BID,BTAB=build_blocks(W3D,load_sizes(base,blocks if blocks is not None else cfg.get('blocks')))
@@ -1621,21 +1626,21 @@ def _assemble(base,cfg,blocks=None):
         LIGHT,BLIGHT=build_light(W3D,emis,ins if ins.any() else None)
     cam=cfg.get('camera') or {};r=dict(cfg.get('render') or {})
     for k,v in (('ao',True),('skip16',True),('sdf',True),('pyr',False),('fov',72.0)):r.setdefault(k,v)
-    r['fl']=float(r.get('fl') or (RW/2)/math.tan(math.radians(float(r['fov']))/2))
+    r['fl']=float(r.get('fl') or ((int(rw)/2 if rw else RW/2))/math.tan(math.radians(float(r['fov']))/2))   # 没给 fl 就按水平 fov 和实际渲染宽度推
     return {'W3D':W3D,'BID':BID,'BTAB':BTAB,'IID':IID,'MINS':MINS,'MODELS':MODELS,'PAL':PAL,'DYNV':DYNV,'ENT':ents,
             'LIGHT':LIGHT,'BLIGHT':BLIGHT,'MACRO':build_macro(W3D,ins if ins.any() else None),
             'TEXS':TEXS,'TEXA':TEXA,'S_FACE':S_FACE,'blocks':names,
             'camera':{'pos':tuple(cam.get('pos',(WX/2.0,WY-6.0,WZ/2.0))),'yaw':float(cam.get('yaw',0.0)),'pitch':float(cam.get('pitch',1.2))},
             'sun':tuple((cfg.get('sun') or {}).get('dir',(0.4,-0.8,0.3))),'render':r}
 
-def load_scene(path):
-    """读一个场景目录（或直接给 scene.json）。返回的东西直接能喂 make_engine。"""
+def load_scene(path,rw=None):
+    """读一个场景目录（或直接给 scene.json）。返回的东西直接能喂 make_engine。rw 是渲染宽度，只影响没显式写 fl 时按 fov 推的焦距。"""
     p=os.path.abspath(path)
     if os.path.isdir(p):p=os.path.join(p,'scene.json')
     if not os.path.exists(p):raise FileNotFoundError('找不到场景文件：%s'%p)
-    return _assemble(os.path.dirname(p),json.load(open(p,encoding='utf-8-sig')))
+    return _assemble(os.path.dirname(p),json.load(open(p,encoding='utf-8-sig')),rw=rw)
 
-def make_engine(ctx,b,stat=False):
+def make_engine(ctx,b,stat=False,rw=None,rh=None):
     """把手里的场景包变成渲染器。ctx 要 require=430。顺手把数组规整成 C 连续——
     npy 切片、转置出来的数组不是连续的，直接喂 texture3d 会报 ndarray is not C-contiguous。"""
     r=b['render']
@@ -1645,7 +1650,7 @@ def make_engine(ctx,b,stat=False):
     return BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,b['TEXS'],b['TEXA'],b['S_FACE'],
         sdf=bool(r.get('sdf',True)),pyr=bool(r.get('pyr',False)),skip16=bool(r.get('skip16',True)),stat=stat,
         BID=b.get('BID'),BTAB=b.get('BTAB'),IID=b.get('IID'),MINS=b.get('MINS'),MODELS=b.get('MODELS'),PAL=b.get('PAL'),
-        DYNV=b.get('DYNV'),ENT=b.get('ENT'))
+        DYNV=b.get('DYNV'),ENT=b.get('ENT'),rw=rw,rh=rh)
 
 def demo_scene():
     """一份不用任何素材的内置场景：起伏地形 + 草皮 + 一个发光方块。拿来验管路用。"""
@@ -1685,20 +1690,28 @@ void main(){o=vec4(texture(src,uv).rgb,1.0);}"""
 
 
 def main(argv=None):
-    """python 你下载的那个文件名.py [场景目录] [宽 高] [--frames N]
+    """python 你下载的那个文件名.py [场景目录] [宽 高] [--res RW RH] [--frames N]
 
     WASD 平移、空格/Shift 升降、移动鼠标转头、Esc 退出，标题栏实时显示帧率。
-    不给场景就是 scenes/demo；不给尺寸就是 960x600（引擎内部固定 480x300，窗口只做放大）。
+    不给场景就是 scenes/demo；不给宽高就是 960x600（窗口只做放大，画面从显卡直接贴屏）。
+    不给 --res 时引擎按 480x300 渲染；--res RW RH 直接在命令行改渲染分辨率（宽整除 8、高整除 4），
+    例如 python 文件名.py scenes/demo 1280 800 --res 960 600。
     --frames N 是自动化验证用的：跑 N 帧就退出。"""
     import sys
     a=list(sys.argv[1:] if argv is None else argv)
-    frames=None;rest=[];i=0
+    frames=None;res=None;rest=[];i=0
     while i<len(a):
         if a[i]=='--frames':frames=int(a[i+1]);i+=2
+        elif a[i]=='--res':
+            try:res=(int(a[i+1]),int(a[i+2]))
+            except (IndexError,ValueError):raise SystemExit('--res 后面要跟两个整数：--res 宽 高，例如 --res 640 400')
+            i+=3
         else:rest.append(a[i]);i+=1
     path=rest[0] if rest else os.path.join('scenes','demo')
     W=int(rest[1]) if len(rest)>1 else 960
     H=int(rest[2]) if len(rest)>2 else 600
+    rw,rh=res if res else (RW,RH)
+    if rw<8 or rh<4 or rw%8 or rh%4:raise SystemExit('渲染分辨率 %dx%d 不合法：宽要能被 8 整除、高要能被 4 整除（工作组 8x4）'%(rw,rh))
     try:import pygame
     except Exception:raise SystemExit('开窗口要 pygame-ce：pip install pygame-ce')
     if moderngl is None:raise SystemExit('要 moderngl 5.x：pip install moderngl')
@@ -1712,7 +1725,7 @@ def main(argv=None):
         except Exception:pass
         sur=pygame.display.set_mode((W,H),pygame.OPENGL|pygame.DOUBLEBUF)
         ctx=moderngl.create_context()
-        b=load_scene(path);eng=make_engine(ctx,b)
+        b=load_scene(path,rw);eng=make_engine(ctx,b,rw=rw,rh=rh)
         blit,vao=_gl_blit(ctx)
     except Exception as e:                 # 没有 4.3 core（老显卡/老驱动）就退回原来那套：回读 + pygame 放大
         print('GL 窗口开不了（%s），退回软件显示：帧率会低不少'%e)
@@ -1723,7 +1736,7 @@ def main(argv=None):
         pygame.display.quit();pygame.display.init()
         sur=pygame.display.set_mode((W,H))
         ctx=moderngl.create_standalone_context(require=430)
-        b=load_scene(path);eng=make_engine(ctx,b)
+        b=load_scene(path,rw);eng=make_engine(ctx,b,rw=rw,rh=rh)
     for e in (b.get('ENT') or ()):eng.spawn(e['name'])    # 行为包里定义的活体，进场景就先造出来
     c,r=b['camera'],b['render']
     cam=[float(v) for v in c['pos']];yaw=float(c['yaw']);pitch=float(c['pitch'])
