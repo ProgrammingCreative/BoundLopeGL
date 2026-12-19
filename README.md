@@ -111,13 +111,13 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-release-v1.2.0.py scenes/demo    # 发行版就叫这个
+    python BoundLopeGL-release-v1.2.1.py scenes/demo    # 发行版就叫这个
     python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-release-v1.2.0.py
+    BoundLopeGL-release-v1.2.1.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -134,8 +134,8 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-release-v1.2.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.2.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.2.1.py scenes/demo_big
+    python BoundLopeGL-release-v1.2.1.py scenes/demo 1280 800
 
 引擎固定渲 480×300，窗口只是把它放大。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的
 那张纹理直接被一个铺满屏的三角形贴上去（最近邻采样），CPU 一个像素都不碰。所以窗口开大几乎不花钱，
@@ -150,12 +150,12 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 所以改渲染的流程是三行：
 
     # 1. 编辑 shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.2.0.py     # 2. 同步进引擎文件
-    python BoundLopeGL-release-v1.2.0.py scenes/demo               # 3. 跑
+    python tools/embed_shader.py BoundLopeGL-release-v1.2.1.py     # 2. 同步进引擎文件
+    python BoundLopeGL-release-v1.2.1.py scenes/demo               # 3. 跑
 
 改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.2.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.2.1.py --check
 
 它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
 
@@ -172,7 +172,7 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.2.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.2.1.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)

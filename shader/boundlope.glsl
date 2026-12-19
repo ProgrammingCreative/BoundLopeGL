@@ -61,33 +61,40 @@ const float FARFOG=80.0;
 shared uvec2 sh_m4[64];        // 相机所在块 ±2 的 4x4x4 块掩码，一个 tile 的 32 个像素共用同一份
 shared int sh_bx,sh_by,sh_bz;   // 窗口原点块坐标，拆三个 int：shared 里的 ivec3 是 16 字节对齐，Intel 驱动上容易错位
 
+uvec2 block_mask(int qx,int qy,int qz){          // 块坐标查掩码：窗口内走 LDS，出窗口才回 SSBO
+    if(qx<0||qx>=32||qy<0||qy>=24||qz<0||qz>=32)return uvec2(0u,0u);
+    int lx=qx-sh_bx,ly=qy-sh_by,lz=qz-sh_bz;
+    if(lx>=0&&lx<4&&ly>=0&&ly<4&&lz>=0&&lz<4)return sh_m4[lx+4*ly+16*lz];   // 必须跟上面载入时的 k 拆分同序
+    return m4[(qx*24+qy)*32+qz];
+}
+
 bool solid_cell(int x,int y,int z){
-    if(y<0||y>=WY)return false;
-    if(x<u_off.x||x>=u_off.x+WX||z<u_off.y||z>=u_off.y+WZ)return false;
-    if(texelFetch(u_w3d,ivec3(z-u_off.y,y,x-u_off.x),0).r!=0u)return true;
+    int qx=x-u_off.x,qy=y,qz=z-u_off.y;
+    if(qy<0||qy>=WY||qx<0||qx>=WX||qz<0||qz>=WZ)return false;
+    if(texelFetch(u_w3d,ivec3(qz,qy,qx),0).r!=0u)return true;
     //@INS_BEGIN@
-    if(u_insn!=0&&texelFetch(u_iid,ivec3(z-u_off.y,y,x-u_off.x),0).r!=0u)return true;
+    if(u_insn!=0&&texelFetch(u_iid,ivec3(qz,qy,qx),0).r!=0u)return true;
 //@INS_END@
     return false;
 }
 
-int ao_at(vec3 b,vec3 t1,vec3 t2,float c1,float c2){
-    float d1=2.0*c1-1.0,d2=2.0*c2-1.0;
-    vec3 s1=b+d1*t1;
-    vec3 s2=b+d2*t2;
-    vec3 cn=s1+d2*t2;
-    bool q1=solid_cell(int(floor(s1.x)),int(floor(s1.y)),int(floor(s1.z)));
-    bool q2=solid_cell(int(floor(s2.x)),int(floor(s2.y)),int(floor(s2.z)));
-    bool qc=solid_cell(int(floor(cn.x)),int(floor(cn.y)),int(floor(cn.z)));
+int ao_corner(bool q1,bool q2,bool qc){
     if(q1&&q2)return 0;
     return 3-((q1?1:0)+(q2?1:0)+(qc?1:0));
 }
 
 float ao_face(vec3 bx,vec3 b,vec3 t1,vec3 t2,float f1,float f2){
-    float a00=float(ao_at(b,t1,t2,0.0,0.0));
-    float a10=float(ao_at(b,t1,t2,1.0,0.0));
-    float a01=float(ao_at(b,t1,t2,0.0,1.0));
-    float a11=float(ao_at(b,t1,t2,1.0,1.0));
+    // 四个角共用邻居格：±t1、±t2 四个轴向邻格只查一次，共 8 次 solid_cell（原来 4 角 × 3 = 12 次）
+    vec3 sm1=b-t1,sp1=b+t1,sm2=b-t2,sp2=b+t2;
+    bool m1=solid_cell(int(floor(sm1.x)),int(floor(sm1.y)),int(floor(sm1.z)));
+    bool p1=solid_cell(int(floor(sp1.x)),int(floor(sp1.y)),int(floor(sp1.z)));
+    bool m2=solid_cell(int(floor(sm2.x)),int(floor(sm2.y)),int(floor(sm2.z)));
+    bool p2=solid_cell(int(floor(sp2.x)),int(floor(sp2.y)),int(floor(sp2.z)));
+    vec3 c00=sm1-t2,c10=sp1-t2,c01=sm1+t2,c11=sp1+t2;
+    float a00=float(ao_corner(m1,m2,solid_cell(int(floor(c00.x)),int(floor(c00.y)),int(floor(c00.z)))));
+    float a10=float(ao_corner(p1,m2,solid_cell(int(floor(c10.x)),int(floor(c10.y)),int(floor(c10.z)))));
+    float a01=float(ao_corner(m1,p2,solid_cell(int(floor(c01.x)),int(floor(c01.y)),int(floor(c01.z)))));
+    float a11=float(ao_corner(p1,p2,solid_cell(int(floor(c11.x)),int(floor(c11.y)),int(floor(c11.z)))));
     return (a00*(1.0-f1)+a10*f1)*(1.0-f2)+(a01*(1.0-f1)+a11*f1)*f2;
 }
 
@@ -97,13 +104,6 @@ bool ray_box(int ix,int iy,int iz){
     int gz=(iz-u_off.y)>>4;
     if(gx<0||gx>=8||gy<0||gy>=6||gz<0||gz>=8)return true;
     return texelFetch(u_macro,ivec3(gz,gy,gx),0).r==0;
-}
-
-uvec2 block_mask(int qx,int qy,int qz){          // 块坐标查掩码：窗口内走 LDS，出窗口才回 SSBO
-    if(qx<0||qx>=32||qy<0||qy>=24||qz<0||qz>=32)return uvec2(0u,0u);
-    int lx=qx-sh_bx,ly=qy-sh_by,lz=qz-sh_bz;
-    if(lx>=0&&lx<4&&ly>=0&&ly<4&&lz>=0&&lz<4)return sh_m4[lx+4*ly+16*lz];   // 必须跟上面载入时的 k 拆分同序
-    return m4[(qx*24+qy)*32+qz];
 }
 
 void main(){
