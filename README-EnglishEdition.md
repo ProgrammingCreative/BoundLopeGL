@@ -122,13 +122,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-release-v1.2.1.py scenes/demo    # that is the release file name
+    python BoundLopeGL-release-v1.3.0.py scenes/demo    # that is the release file name
     python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-release-v1.2.1.py
+    BoundLopeGL-release-v1.3.0.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -146,9 +146,9 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-release-v1.2.1.py scenes/demo_big
-    python BoundLopeGL-release-v1.2.1.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.2.1.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
+    python BoundLopeGL-release-v1.3.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.3.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.3.0.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
 
 By default the engine renders at 480x300 and the window only scales that up. To change the render
 resolution pass `--res W H` (W must be divisible by 8, H by 4, e.g. `--res 960 600`); the focal
@@ -168,13 +168,13 @@ never read at run time, one .py is still the whole program.
 So changing anything about rendering is three lines:
 
     # 1. edit shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.2.1.py     # 2. splice it into the engine
-    python BoundLopeGL-release-v1.2.1.py scenes/demo               # 3. run
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.0.py     # 2. splice it into the engine
+    python BoundLopeGL-release-v1.3.0.py scenes/demo               # 3. run
 
 Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
 running the old copy. One command tells you where you stand:
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.2.1.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.0.py --check
 
 It compares without writing, exits with code 1 when the two disagree, and prints both line counts
 and SHA-256 hashes.
@@ -195,7 +195,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.2.1.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -218,7 +218,8 @@ API
 ---
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
             sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
-            IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None)
+            IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None,
+            rw=None, rh=None, wg=None, mip=True)
 
     ctx      an existing moderngl context, created with require=430
     sdf      branch C, distance-field hop, on by default
@@ -236,6 +237,10 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
              every dynamic look already baked for each orientation it declared
     ENT      entities from the behavior pack (load_behavior); never required by the constructor,
              they are just what main() feeds to spawn
+    rw, rh   internal render resolution, default 480x300 (W divisible by 8, H by 4; see Invariants #6)
+    wg       number of persistent workgroups, default 256; a fixed pool loops over 8x4 tiles
+    mip      texture mip-pyramid switch, default True; toggle at run time with `eng.mip = 0/1`,
+             0 matches v1.2.1 texture sampling bit for bit
 
     The instance branch is only compiled when IID is passed. With no instances at all the
     shader is built without that code and runs exactly like the version that never had the
@@ -560,11 +565,15 @@ scene.json:
     {"world":  {"gen": "hills", "base": 10, "amp": 5, "solid": 2, "surface": 3, "seed": 7},
      "camera": {"pos": [64, 26, 14], "yaw": 0.0, "pitch": 0.42},
      "sun":    {"dir": [0.4, -0.8, 0.3]},
-     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false},
+     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false, "mip": true},
      "models": {"ball": "models/ball.vox"},
      "instances": [{"model": "ball", "pos": [64, 13, 64], "k": 16, "rot": 0}],
      "packs": {"appearance": "resource_pack/appearance.json",
                "behavior":   "behavior_pack/behavior.json"}}
+
+Render flags: fov is the field of view; ao toggles ambient occlusion; skip16 / sdf / pyr are the
+three hop optimizations; mip toggles the texture mip pyramid (default true; false reproduces
+v1.2.1 texture sampling bit for bit -- see Texture mip-mapping).
 
 models and instances are optional: leave them out and you get a plain block world, with the
 instance branch not even compiled into the shader (see Voxel models).
@@ -608,6 +617,28 @@ the exact two places to change (WX/WY/WZ here, const int RW,RH,WX,WY,WZ in the s
 no silent cropping or padding.
 
 
+Texture mip-mapping
+-------------------
+Block-atlas textures (blocks.json) get mip-mapping by default to fight shimmer/moire at distance:
+
+- On load, numpy builds a 16→8→4→2→1 pyramid by 2x2 box filtering: RGB is alpha-weighted (fully
+  transparent pixels never darken the colour) and alpha is averaged on its own.
+- The atlas is an RGBA8UI integer texture, which cannot use hardware mipmaps/filtering, so all
+  five levels live in extra layers of the same texture array: layer = original layer + lod *
+  base layer count (15 base layers in demo -> 75 layers; uniform `u_txn` carries the base count).
+- At a hit the shader derives LOD itself: world width of a pixel = hit distance / fl, divided by
+  the incidence cosine to get the surface step, then divided by face world extent / 16 (custom
+  block sizes work automatically); take the max of the u/v directions, log2 gives level 0..4,
+  and `texelFetch(..., lod)` fetches two levels blended by the fractional part (trilinear).
+- Applies to the block atlas `u_tex` only; .vox models shade by palette lookup per voxel and
+  never touch this texture, so they are unaffected.
+- Switch: `"render": {"mip": false}` in scene.json or `eng.mip = 0` at run time; off reproduces
+  v1.2.1 texture sampling bit for bit (355-case gate passes). Pixels with LOD=0 (less than one
+  texel per pixel) stay pixel-identical; only distance changes. Measured: ~65% of far-field
+  pixels change and 0% of near pixels, horizontal high-frequency noise roughly halves
+  (3.78 -> 1.81), and the cost is in the noise (0-1% vs mip off; 4K's 2% median is noise).
+
+
 Loader API
 ----------
     build_macro(W3D)                 -> MACRO, 16^3 occupancy; never build this by hand
@@ -643,6 +674,11 @@ Invariants (read this before touching the shader)
    Render resolution defaults to 480x300 and can be overridden per engine via `rw=`/`rh=` or
    from the command line with `--res W H` (the engine substitutes the `const int` line before
    compiling; W must be divisible by 8 and H by 4, otherwise it fails loudly).
+7. The atlas is an integer texture: hardware mipmaps and filtering are unavailable. The five mip
+   levels are stored by hand in extra layers of the texture array (layer = base layer + lod *
+   base count u_txn), sampled with texelFetch at explicit coordinates, and LOD is computed in
+   the shader from pixel angle x distance. If you change the atlas size (16), update the level
+   count and constants such as `16>>l0` and `16.0/(eu*cn)` together.
 
 All of these live in `shader/boundlope.glsl`; after editing, run `tools/embed_shader.py` to splice
 it into the .py.
@@ -650,7 +686,8 @@ it into the .py.
 
 Performance
 -----------
-Development machine: Intel Arc 140T, 480x300 (115200 pixels, 3600 workgroups of 8x4).
+Development machine: Intel Arc 140T, 480x300 (115200 pixels, 3600 tiles of 8x4, claimed by a pool
+of 256 persistent workgroups).
 
     view                     frame rate
     looking down at ground   ~2600
@@ -674,6 +711,20 @@ them off only changes speed:
 Jumps like SDF barely pay off in a pure voxel scene, because block geometry is hard and
 grid-aligned. Their value is that the same intersection code can later eat arbitrary shapes
 (non-voxel scenes, UI panels) -- the price is maintaining a distance field.
+
+Scheduling and mip-mapping measurements (v1.3.0, demo_big, interleaved median pure-GPU time):
+
+    v1.2.1 -> v1.3.0 (persistent workgroups + mip on)
+    480x300     0.468 -> 0.480 ms (-2.5%)
+    1920x1080   5.350 -> 5.303 ms (+0.9%)
+    2880x1800  12.576 -> 12.167 ms (+3.4%)
+    3840x2160  19.687 -> 19.872 ms (-0.9%, noise)
+
+Persistent workgroups alone add roughly 3-5% at high resolution; mip on/off differs by 0-1%
+(4K's 2% median difference is noise: the minima are practically identical). At 480x300 the
+per-tile sync/atomic overhead makes it ~1-2% slower. An explored per-lane ray-compaction variant
+(persistent ray slots + shared queue) was 25%+ slower on Intel Arc's SIMT due to sparse INIT
+execution, so it was left out per the stop-loss rule.
 
 What model instances cost (paired/interleaved measurement, pure GPU time with a finish):
 

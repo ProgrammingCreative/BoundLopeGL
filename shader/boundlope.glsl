@@ -28,8 +28,10 @@ uniform int   u_pyron;
 uniform isampler3D u_macro;
 layout(std430,binding=1) buffer Mac4Buf{uvec2 m4[];};
 layout(std430,binding=2) buffer StatBuf{uint stat[];};
+layout(std430,binding=3) buffer WorkBuf{uint work[];};     // v1.3 持久工作组队列：work[0]=下一个要发的 tile 号，work[1]=收工计数（最后一个退出的清零）
 uniform int u_stat;
 uniform usampler2DArray u_tex;
+uniform int u_txn,u_mip;         // 贴图 mip 金字塔：u_txn=基础层数（低层偏移 lod*u_txn），u_mip=0 关/1 开
 uniform usampler2D u_sface;
 uniform usampler3D u_bid;        // 每格一个 uint16：这一格属于几号自定义方块，0=普通格
 uniform sampler2D u_btab;        // 方块表，每块两个纹素：(原点xyz)，(三轴边长xyz)
@@ -54,12 +56,14 @@ uniform ivec2 u_off;
 uniform vec3  u_ld;
 uniform int   u_ao,u_skip,u_nsh,u_sdfon;
 uniform vec4  u_sh[32];
+uniform uint  u_ntiles,u_ntx,u_batch,u_wg;   // v1.3 持久线程：总 tile 数、每行 tile 数、每次抢多少 tile、发射的工作组数
 
 const int RW=480,RH=300,WX=128,WY=96,WZ=128;
 const float FARFOG=80.0;
 
 shared uvec2 sh_m4[64];        // 相机所在块 ±2 的 4x4x4 块掩码，一个 tile 的 32 个像素共用同一份
 shared int sh_bx,sh_by,sh_bz;   // 窗口原点块坐标，拆三个 int：shared 里的 ivec3 是 16 字节对齐，Intel 驱动上容易错位
+shared uint sh_batch;           // 本工作组这一轮抢到的起始 tile 号
 
 uvec2 block_mask(int qx,int qy,int qz){          // 块坐标查掩码：窗口内走 LDS，出窗口才回 SSBO
     if(qx<0||qx>=32||qy<0||qy>=24||qz<0||qz>=32)return uvec2(0u,0u);
@@ -116,13 +120,17 @@ void main(){
         int qx=sh_bx+lx,qy=sh_by+ly,qz=sh_bz+lz;
         sh_m4[k]=(qx>=0&&qx<32&&qy>=0&&qy<24&&qz>=0&&qz<32)?m4[(qx*24+qy)*32+qz]:uvec2(0u,0u);
     }
-    barrier();                                   // 必须整组都到齐，越界的像素在这之后才准走
+    barrier();                                   // 必须整组都到齐；掩码一个工作组只搬一次，整帧复用
 
-    ivec2 pid=ivec2(gl_GlobalInvocationID.xy);
-    if(pid.x>=RW||pid.y>=RH)return;
-
-    int px=pid.x;
-    int py=pid.y;
+    for(;;){                                     // 持久循环：抢一批 8x4 tile 干完再抢下一批，不再每个 tile 起一个工作组
+        if(tid==0)sh_batch=atomicAdd(work[0],u_batch);
+        barrier();
+        uint b0=sh_batch;
+        if(b0>=u_ntiles)break;
+        uint b1=b0+u_batch;if(b1>u_ntiles)b1=u_ntiles;
+        for(uint ti=b0;ti<b1;ti++){
+            int px=int(ti%u_ntx)*8+(tid&7);
+            int py=int(ti/u_ntx)*4+(tid>>3);
 
     float scx=(float(px)-float(RW)*0.5+0.5)/u_fl;
     float scy=-(float(py)-float(RH)*0.5+0.5)/u_fl;
@@ -687,13 +695,33 @@ void main(){
                 if(stz<0)u=1.0-u;
             }
         }
-        int tx=int(u*16.0);
-        if(tx<0)tx=0;else if(tx>15)tx=15;
-        int ty=int(v*16.0);
-        if(ty<0)ty=0;else if(ty>15)ty=15;
         int tface=((face==1&&ny==-1)?0:((face==1&&ny==1)?2:1));
-        uvec4 tc=texelFetch(u_tex,ivec3(tx,ty,int(vid)*3+tface),0);
-        r=float(tc.r);g=float(tc.g);b=float(tc.b);fal=float(tc.a)/255.0;
+        int bl=int(vid)*3+tface;
+        float lodf=0.0;
+        if(u_mip!=0){
+            // 每像素的射线锥在命中点覆盖世界宽度 t/fl；再除入射角余弦换成表面上的步长
+            float fp=t/u_fl;
+            float cn=abs((face==0)?d.x:((face==1)?d.y:d.z));
+            if(cn<0.08)cn=0.08;                      // 极掠射封顶，避免一路掉到 1×1
+            float eu=(face==0)?bs.z:bs.x;            // 该面沿 u 的世界边长（格，自定义尺寸同样适用）
+            float ev=(face==0)?bs.y:((face==1)?bs.z:bs.y);   // 沿 v 的世界边长
+            float tex=max(fp*16.0/(eu*cn),fp*16.0/(ev*cn));  // 一个像素跨了多少纹素
+            if(tex>1.0)lodf=log2(tex);
+            if(lodf>4.0)lodf=4.0;
+        }
+        int l0=int(floor(lodf));
+        float fr=lodf-float(l0);
+        int s0=16>>l0;
+        int tx=int(u*float(s0));if(tx<0)tx=0;else if(tx>=s0)tx=s0-1;
+        int ty=int(v*float(s0));if(ty<0)ty=0;else if(ty>=s0)ty=s0-1;
+        vec4 c=vec4(texelFetch(u_tex,ivec3(tx,ty,bl+l0*u_txn),0));
+        if(fr>0.001&&l0<4){                          // 三线性：两级 mip 之间按小数位混合
+            int l1=l0+1,s1=16>>l1;
+            int x1=int(u*float(s1));if(x1<0)x1=0;else if(x1>=s1)x1=s1-1;
+            int y1=int(v*float(s1));if(y1<0)y1=0;else if(y1>=s1)y1=s1-1;
+            c=mix(c,vec4(texelFetch(u_tex,ivec3(x1,y1,bl+l1*u_txn),0)),fr);
+        }
+        r=c.r;g=c.g;b=c.b;fal=c.a/255.0;
         }
         float br=0.45+0.55*max(0.0,float(nx)*u_ld.x+float(ny)*u_ld.y+float(nz)*u_ld.z);
         vec3 h=vec3(ex+t*d.x,ey+t*d.y,ez+t*d.z);
@@ -752,5 +780,12 @@ void main(){
     else col=vec3(acc_r,acc_g,acc_b)/acc_a;
     col=clamp(floor(col),0.0,255.0);
     if(acc_a<0.01){col=vec3(140.0,200.0,245.0);tmin=80.0;}
-    imageStore(img_out,pid,vec4(col/255.0,tmin/FARFOG));
+            imageStore(img_out,ivec2(px,py),vec4(col/255.0,tmin/FARFOG));
+        }
+        barrier();                               // 整组都读完 sh_batch 再抢下一批
+    }
+    if(tid==0){                                  // 队列自复位：所有工作组都抢空后，最后一个退出的把计数器清回 0
+        uint d=atomicAdd(work[1],1u);
+        if(d==u_wg-1u){atomicExchange(work[0],0u);atomicExchange(work[1],0u);}
+    }
 }

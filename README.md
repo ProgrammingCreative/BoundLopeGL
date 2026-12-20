@@ -111,13 +111,13 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-release-v1.2.1.py scenes/demo    # 发行版就叫这个
+    python BoundLopeGL-release-v1.3.0.py scenes/demo    # 发行版就叫这个
     python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-release-v1.2.1.py
+    BoundLopeGL-release-v1.3.0.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -134,9 +134,9 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-release-v1.2.1.py scenes/demo_big
-    python BoundLopeGL-release-v1.2.1.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.2.1.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
+    python BoundLopeGL-release-v1.3.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.3.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.3.0.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
 
 引擎默认按 480×300 渲染，窗口只是把它放大；想改渲染分辨率就加 `--res 宽 高`（宽要能被 8 整除、
 高要能被 4 整除，比如 `--res 960 600`），FOV 会按新宽度自动重算焦距，画面比例不变。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的
@@ -152,12 +152,12 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 所以改渲染的流程是三行：
 
     # 1. 编辑 shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.2.1.py     # 2. 同步进引擎文件
-    python BoundLopeGL-release-v1.2.1.py scenes/demo               # 3. 跑
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.0.py     # 2. 同步进引擎文件
+    python BoundLopeGL-release-v1.3.0.py scenes/demo               # 3. 跑
 
 改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.2.1.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.0.py --check
 
 它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
 
@@ -174,7 +174,7 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.2.1.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -196,7 +196,8 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 ----
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
             sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
-            IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None)
+            IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None,
+            rw=None, rh=None, wg=None, mip=True)
 
     ctx      已建好的 moderngl 上下文，要 require=430
     sdf      C 分支：距离场跳跃，默认开
@@ -212,6 +213,9 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     DYNV     {look: {朝向: (z 偏移, 调色板行, 每格体素数, sx, sy, sz)}}，由 build_instances 生成：
              每个动态 look 声明的朝向都已经烘好了
     ENT      行为包里的实体列表（load_behavior），构造函数不强制要，main() 拿它去 spawn
+    rw, rh   内部分辨率，默认 480×300（宽须整除 8、高须整除 4，见「关键约定」第 6 条）
+    wg       持久工作组数，默认 256；每帧固定发射这么多组循环抢 8×4 tile（性能调优用）
+    mip      贴图 MIP 金字塔开关，默认 True；运行时改 eng.mip = 0/1 可随时切换，0 与 v1.2.1 逐位一致
 
     传了 IID 才会把实例那段分支编进着色器；一个实例都不传时编译的是没有实例的版本，
     跑起来跟没有这个功能时一模一样（实测 ±0%）。反过来，建引擎时没实例、后面 sync 再塞
@@ -484,11 +488,14 @@ scene.json：
     {"world":  {"gen": "hills", "base": 10, "amp": 5, "solid": 2, "surface": 3, "seed": 7},
      "camera": {"pos": [64, 26, 14], "yaw": 0.0, "pitch": 0.42},
      "sun":    {"dir": [0.4, -0.8, 0.3]},
-     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false},
+     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false, "mip": true},
      "models": {"球": "models/ball.vox"},
      "instances": [{"model": "球", "pos": [64, 13, 64], "k": 16, "rot": 0}],
      "packs": {"appearance": "resource_pack/appearance.json",
                "behavior":   "behavior_pack/behavior.json"}}
+
+render 里的开关：fov 视场角；ao 环境光遮蔽；skip16 / sdf / pyr 三个跳跃优化；mip 贴图 MIP 映射
+（默认 true，写成 false 后贴图采样与 v1.2.1 逐位一致，见「贴图 MIP 映射」）。
 
 models 和 instances 可以不写——不写就是纯方块世界，着色器里连实例分支都不编（见「模型实例」）。
 
@@ -528,6 +535,24 @@ blocks.json：
 （本文件的 WX/WY/WZ，着色器里那行 const int RW,RH,WX,WY,WZ）。不做静默裁剪或补边。
 
 
+贴图 MIP 映射
+-------------
+方块图集（blocks.json 的贴图）默认开启 MIP 映射，解决远处贴图闪烁/摩尔纹：
+
+- Python 侧加载时用 numpy 生成 16→8→4→2→1 五级金字塔：每级 2×2 盒式下采样，RGB 按 alpha 加权
+  平均（全透明像素的 RGB 不拉黑颜色），alpha 单独平均。
+- 贴图是 RGBA8UI 整数纹理，不能走硬件 mipmap/过滤，所以五级全塞进同一个纹理数组的追加层：
+  层号 = 原层 + lod × 基础层数（demo 是 15 个基础层 → 75 层，uniform `u_txn` 传基础层数）。
+- 着色器命中后自己算 LOD：像素世界宽度 = 命中距离 / fl，除入射角余弦换成表面步长，再除「该面
+  世界边长 / 16」（自定义方块尺寸自动适用），取 u/v 两方向最大值，log2 得 0..4 级；整数纹理用
+  `texelFetch(..., lod)` 取两级并按小数位线性混合（三线性）。
+- 只作用于方块图集 u_tex；.vox 模型是按体素查调色板的纯色，不走这张贴图，自然不受影响。
+- 开关：scene.json 里 `"render": {"mip": false}`，或运行时 `eng.mip = 0`；关闭后与 v1.2.1 的
+  贴图采样逐位一致（355 组门禁通过）。LOD=0（像素覆盖不到 1 个纹素）的像素与旧版逐像素相同，
+  只有远处会变。实测默认视角远景约 65% 像素改色、近处 0%，横向高频噪声约减半（3.78→1.81）；
+  开销在噪声内（相对关 MIP 的耗时差 0~1%，4K 中位差 2% 但最小值几乎相同）。
+
+
 加载层 API
 ----------
     build_macro(W3D)                 → MACRO，16³ 占用表；别手算
@@ -558,13 +583,16 @@ blocks.json：
 6. 世界尺寸（128×96×128）是着色器里的 const，写死的，构造时会校验；渲染分辨率默认 480×300，
    可以构造时传 `rw=`/`rh=` 或命令行 `--res 宽 高` 覆盖（着色器里那行 const int 由引擎在编译前替换），
    宽须整除 8、高须整除 4，不合法直接报错。
+7. 贴图是整数纹理，硬件 mipmap/过滤都用不了：五级 mip 手工存在纹理数组追加层里（层号 = 原层 +
+   lod × 基础层数 u_txn），采样一律 texelFetch 指定坐标，LOD 由着色器按像素张角×距离自算。
+   改图集尺寸（16）时 mip 级数、`16>>l0`、`16.0/(eu*cn)` 这些常数要一起改。
 
 这几条都发生在 `shader/boundlope.glsl` 里，改完跑一次 `tools/embed_shader.py` 同步进 .py。
 
 
 性能
 ----
-开发机：Intel Arc 140T，480×300（115200 像素，3600 个 8×4 工作组）。
+开发机：Intel Arc 140T，480×300（115200 像素，3600 个 8×4 tile，由 256 个持久工作组循环领取）。
 
     视角              帧率
     低头看地面        约 2600
@@ -582,6 +610,18 @@ blocks.json：
 
 SDF 这类跳跃在纯体素场景里几乎不赚，因为方块几何本身是硬的、格子对齐的；它的价值在于同一套
 求交代码以后能吃任意形状（非体素场景、UI 面板），代价是多维护一层距离场。
+
+调度与 MIP 的实测（v1.3.0，demo_big，同轮交替测中位，纯 GPU 时间）：
+
+    v1.2.1 → v1.3.0（持久工作组 + MIP 开）
+    480×300     0.468 → 0.480 ms（−2.5%）
+    1920×1080   5.350 → 5.303 ms（+0.9%）
+    2880×1800  12.576 → 12.167 ms（+3.4%）
+    3840×2160  19.687 → 19.872 ms（−0.9%，噪声内）
+
+持久工作组本身高分辨率约 +3~5%；MIP 开/关的差在 0~1%（4K 中位差 2% 但最小值几乎相同，判噪声）；
+480×300 因为 per-tile 同步/原子开销反而略慢约 1~2%。探索过的逐 lane 光线压缩（持久光线槽 +
+组内队列）在 Intel Arc 的 SIMT 上因 INIT 散列化慢 25% 以上，按止损线未合入。
 
 模型实例的代价（配对交替测量，插了 finish 的纯 GPU 时间，同位相机）：
 
