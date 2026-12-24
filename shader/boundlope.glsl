@@ -349,23 +349,11 @@ void main(){
             if(tj>FARFOG)break;
             float bx=x0+tj*d.x,by=y0+tj*d.y,bz=z0+tj*d.z;
             face=-1;
-            if(t16x<=tj+1e-5){
-                int jx=((ix-u_off.x)>>4)+stx;
-                bx=(stx>0)?float(u_off.x+(jx<<4)):float(u_off.x+(jx<<4)+16-1e-4);
-                if(face<0)face=0;
-            }
-            if(t16y<=tj+1e-5){
-                int jy=(iy>>4)+sty;
-                by=(sty>0)?float(jy<<4):float((jy<<4)+16-1e-4);
-                if(face<0)face=1;
-            }
-            if(t16z<=tj+1e-5){
-                int jz=((iz-u_off.y)>>4)+stz;
-                bz=(stz>0)?float(u_off.y+(jz<<4)):float(u_off.y+(jz<<4)+16-1e-4);
-                if(face<0)face=2;
-            }
+            // 跨越轴走整数边界落地：|坐标|≥2048 时 float32 间距是 2^-12，边界-1e-4 会被舍入回旧盒→原地死跳
+            if(t16x>tj+1e-5)ix=int(floor(bx));else{face=0;int q16x=u_off.x+((((ix-u_off.x)>>4)+stx)<<4);ix=(stx>0)?q16x:(q16x+15);bx=float((stx>0)?ix:ix+1);}
+            if(t16y>tj+1e-5)iy=int(floor(by));else{int q16y=((iy>>4)+sty)<<4;if(face<0)face=1;iy=(sty>0)?q16y:(q16y+15);by=float((sty>0)?iy:iy+1);}
+            if(t16z>tj+1e-5)iz=int(floor(bz));else{int q16z=u_off.y+((((iz-u_off.y)>>4)+stz)<<4);if(face<0)face=2;iz=(stz>0)?q16z:(q16z+15);bz=float((stz>0)?iz:iz+1);}
             if(face<0)face=0;
-            ix=int(floor(bx));iy=int(floor(by));iz=int(floor(bz));
             g16x=(ix-u_off.x)>>4;g16y=iy>>4;g16z=(iz-u_off.y)>>4;
             if(d.x!=0.0)t1x=tj+abs(float(ix+bx1)-bx)*tdx;
             if(d.y!=0.0)t1y=tj+abs(float(iy+by1)-by)*tdy;

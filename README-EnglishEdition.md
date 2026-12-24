@@ -122,13 +122,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-release-v1.3.0.py scenes/demo    # that is the release file name
+    python BoundLopeGL-release-v1.3.1.py scenes/demo    # that is the release file name
     python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-release-v1.3.0.py
+    BoundLopeGL-release-v1.3.1.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -146,9 +146,9 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-release-v1.3.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.3.0.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.3.0.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
+    python BoundLopeGL-release-v1.3.1.py scenes/demo_big
+    python BoundLopeGL-release-v1.3.1.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.3.1.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
 
 By default the engine renders at 480x300 and the window only scales that up. To change the render
 resolution pass `--res W H` (W must be divisible by 8, H by 4, e.g. `--res 960 600`); the focal
@@ -168,13 +168,13 @@ never read at run time, one .py is still the whole program.
 So changing anything about rendering is three lines:
 
     # 1. edit shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.0.py     # 2. splice it into the engine
-    python BoundLopeGL-release-v1.3.0.py scenes/demo               # 3. run
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.1.py     # 2. splice it into the engine
+    python BoundLopeGL-release-v1.3.1.py scenes/demo               # 3. run
 
 Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
 running the old copy. One command tells you where you stand:
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.1.py --check
 
 It compares without writing, exits with code 1 when the two disagree, and prints both line counts
 and SHA-256 hashes.
@@ -195,7 +195,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.1.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -240,7 +240,7 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     rw, rh   internal render resolution, default 480x300 (W divisible by 8, H by 4; see Invariants #6)
     wg       number of persistent workgroups, default 256; a fixed pool loops over 8x4 tiles
     mip      texture mip-pyramid switch, default True; toggle at run time with `eng.mip = 0/1`,
-             0 matches v1.2.1 texture sampling bit for bit
+             0 disables mip-mapping (sampling falls back to the pre-mip path)
 
     The instance branch is only compiled when IID is passed. With no instances at all the
     shader is built without that code and runs exactly like the version that never had the
@@ -572,8 +572,8 @@ scene.json:
                "behavior":   "behavior_pack/behavior.json"}}
 
 Render flags: fov is the field of view; ao toggles ambient occlusion; skip16 / sdf / pyr are the
-three hop optimizations; mip toggles the texture mip pyramid (default true; false reproduces
-v1.2.1 texture sampling bit for bit -- see Texture mip-mapping).
+three hop optimizations; mip toggles the texture mip pyramid (default true; false disables
+mip-mapping -- see Texture mip-mapping).
 
 models and instances are optional: leave them out and you get a plain block world, with the
 instance branch not even compiled into the shader (see Voxel models).
@@ -632,9 +632,9 @@ Block-atlas textures (blocks.json) get mip-mapping by default to fight shimmer/m
   and `texelFetch(..., lod)` fetches two levels blended by the fractional part (trilinear).
 - Applies to the block atlas `u_tex` only; .vox models shade by palette lookup per voxel and
   never touch this texture, so they are unaffected.
-- Switch: `"render": {"mip": false}` in scene.json or `eng.mip = 0` at run time; off reproduces
-  v1.2.1 texture sampling bit for bit (355-case gate passes). Pixels with LOD=0 (less than one
-  texel per pixel) stay pixel-identical; only distance changes. Measured: ~65% of far-field
+- Switch: `"render": {"mip": false}` in scene.json or `eng.mip = 0` at run time; off falls back
+  to the pre-mip texture sampling path. Pixels with LOD=0 (less than one texel per pixel) keep
+  their sampling unchanged; only distance changes. Measured: ~65% of far-field
   pixels change and 0% of near pixels, horizontal high-frequency noise roughly halves
   (3.78 -> 1.81), and the cost is in the noise (0-1% vs mip off; 4K's 2% median is noise).
 

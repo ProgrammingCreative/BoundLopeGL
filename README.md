@@ -111,13 +111,13 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-release-v1.3.0.py scenes/demo    # 发行版就叫这个
+    python BoundLopeGL-release-v1.3.1.py scenes/demo    # 发行版就叫这个
     python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-release-v1.3.0.py
+    BoundLopeGL-release-v1.3.1.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -134,9 +134,9 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-release-v1.3.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.3.0.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.3.0.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
+    python BoundLopeGL-release-v1.3.1.py scenes/demo_big
+    python BoundLopeGL-release-v1.3.1.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.3.1.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
 
 引擎默认按 480×300 渲染，窗口只是把它放大；想改渲染分辨率就加 `--res 宽 高`（宽要能被 8 整除、
 高要能被 4 整除，比如 `--res 960 600`），FOV 会按新宽度自动重算焦距，画面比例不变。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的
@@ -152,12 +152,12 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 所以改渲染的流程是三行：
 
     # 1. 编辑 shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.0.py     # 2. 同步进引擎文件
-    python BoundLopeGL-release-v1.3.0.py scenes/demo               # 3. 跑
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.1.py     # 2. 同步进引擎文件
+    python BoundLopeGL-release-v1.3.1.py scenes/demo               # 3. 跑
 
 改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.1.py --check
 
 它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
 
@@ -174,7 +174,7 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.1.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -215,7 +215,7 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     ENT      行为包里的实体列表（load_behavior），构造函数不强制要，main() 拿它去 spawn
     rw, rh   内部分辨率，默认 480×300（宽须整除 8、高须整除 4，见「关键约定」第 6 条）
     wg       持久工作组数，默认 256；每帧固定发射这么多组循环抢 8×4 tile（性能调优用）
-    mip      贴图 MIP 金字塔开关，默认 True；运行时改 eng.mip = 0/1 可随时切换，0 与 v1.2.1 逐位一致
+    mip      贴图 MIP 金字塔开关，默认 True；运行时改 eng.mip = 0/1 可随时切换，0 关闭 MIP（贴图采样回到旧做法）
 
     传了 IID 才会把实例那段分支编进着色器；一个实例都不传时编译的是没有实例的版本，
     跑起来跟没有这个功能时一模一样（实测 ±0%）。反过来，建引擎时没实例、后面 sync 再塞
@@ -495,7 +495,7 @@ scene.json：
                "behavior":   "behavior_pack/behavior.json"}}
 
 render 里的开关：fov 视场角；ao 环境光遮蔽；skip16 / sdf / pyr 三个跳跃优化；mip 贴图 MIP 映射
-（默认 true，写成 false 后贴图采样与 v1.2.1 逐位一致，见「贴图 MIP 映射」）。
+（默认 true，写成 false 关闭 MIP，见「贴图 MIP 映射」）。
 
 models 和 instances 可以不写——不写就是纯方块世界，着色器里连实例分支都不编（见「模型实例」）。
 
@@ -547,9 +547,8 @@ blocks.json：
   世界边长 / 16」（自定义方块尺寸自动适用），取 u/v 两方向最大值，log2 得 0..4 级；整数纹理用
   `texelFetch(..., lod)` 取两级并按小数位线性混合（三线性）。
 - 只作用于方块图集 u_tex；.vox 模型是按体素查调色板的纯色，不走这张贴图，自然不受影响。
-- 开关：scene.json 里 `"render": {"mip": false}`，或运行时 `eng.mip = 0`；关闭后与 v1.2.1 的
-  贴图采样逐位一致（355 组门禁通过）。LOD=0（像素覆盖不到 1 个纹素）的像素与旧版逐像素相同，
-  只有远处会变。实测默认视角远景约 65% 像素改色、近处 0%，横向高频噪声约减半（3.78→1.81）；
+- 开关：scene.json 里 `"render": {"mip": false}`，或运行时 `eng.mip = 0`；关闭后贴图采样回到
+  MIP 前的做法。LOD=0（像素覆盖不到 1 个纹素）的像素采样不变，只有远处会变。实测默认视角远景约 65% 像素改色、近处 0%，横向高频噪声约减半（3.78→1.81）；
   开销在噪声内（相对关 MIP 的耗时差 0~1%，4K 中位差 2% 但最小值几乎相同）。
 
 
