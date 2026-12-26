@@ -122,13 +122,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-release-v1.3.1.py scenes/demo    # that is the release file name
+    python BoundLopeGL-release-v1.3.2.py scenes/demo    # that is the release file name
     python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-release-v1.3.1.py
+    BoundLopeGL-release-v1.3.2.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -146,9 +146,9 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-release-v1.3.1.py scenes/demo_big
-    python BoundLopeGL-release-v1.3.1.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.3.1.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
+    python BoundLopeGL-release-v1.3.2.py scenes/demo_big
+    python BoundLopeGL-release-v1.3.2.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.3.2.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
 
 By default the engine renders at 480x300 and the window only scales that up. To change the render
 resolution pass `--res W H` (W must be divisible by 8, H by 4, e.g. `--res 960 600`); the focal
@@ -168,13 +168,13 @@ never read at run time, one .py is still the whole program.
 So changing anything about rendering is three lines:
 
     # 1. edit shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.1.py     # 2. splice it into the engine
-    python BoundLopeGL-release-v1.3.1.py scenes/demo               # 3. run
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.2.py     # 2. splice it into the engine
+    python BoundLopeGL-release-v1.3.2.py scenes/demo               # 3. run
 
 Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
 running the old copy. One command tells you where you stand:
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.1.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.3.2.py --check
 
 It compares without writing, exits with code 1 when the two disagree, and prints both line counts
 and SHA-256 hashes.
@@ -195,7 +195,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.1.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.2.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)

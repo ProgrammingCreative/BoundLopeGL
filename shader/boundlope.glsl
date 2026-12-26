@@ -333,6 +333,7 @@ void main(){
     int cg4=-1;uvec2 cm4=uvec2(0u,0u);
     int steps=0;
     int hvid=-1;
+    bool landed=false;                            // 静态实例 miss 落到包围盒出口格：下一轮跳过步进，直接判这一格
     int lbid=-1;                                  // 上一个贴过的自定义方块，跨多格的块只在最外面贴一次
 
     for(int it=0;it<128;it++){
@@ -342,7 +343,7 @@ void main(){
             cg4=((cqx>>2)*24+(cqy>>2))*32+(cqz>>2);
             cm4=block_mask(cqx>>2,cqy>>2,cqz>>2);
         }
-        if(u_skip!=0&&e16){
+        if(!landed&&u_skip!=0&&e16){
             float tj=t16x;
             if(t16y<tj)tj=t16y;
             if(t16z<tj)tj=t16z;
@@ -370,7 +371,7 @@ void main(){
             if(d.y!=0.0)t4y=tj+abs(float((g4y+by1)<<2)-by)*tdy;
             if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+bz1)<<2))-bz)*tdz;
             tcell=tj;cg4=-1;
-        }else if(cg4>=0&&(cm4.x|cm4.y)==0u){      // B：整个 4³ 块全空，一步跨到块外，省掉中间 3 次逐格
+        }else if(!landed&&cg4>=0&&(cm4.x|cm4.y)==0u){      // B：整个 4³ 块全空，一步跨到块外，省掉中间 3 次逐格
             float tj=t4x;
             if(t4y<tj)tj=t4y;
             if(t4z<tj)tj=t4z;
@@ -388,7 +389,10 @@ void main(){
             if(d.x!=0.0)t4x=tj+abs(float(u_off.x+((g4x+bx1)<<2))-bx)*tdx;
             if(d.y!=0.0)t4y=tj+abs(float((g4y+by1)<<2)-by)*tdy;
             if(d.z!=0.0)t4z=tj+abs(float(u_off.y+((g4z+bz1)<<2))-bz)*tdz;
-            tcell=tj;cg4=-1;        }else{
+            tcell=tj;cg4=-1;
+        }else if(landed){
+            landed=false;
+        }else{
             bool jumped=false;   // C/D 跳完不再步进：落地那一格必须自己送去底部判定，否则每次跳都漏掉一格
             if(u_pyron!=0){                      // D：金字塔。粗层存保守下界，还要减掉"当前点到格心"的距离才安全
                 vec3 pp=vec3(x0+tcell*d.x,y0+tcell*d.y,z0+tcell*d.z);
@@ -570,7 +574,7 @@ void main(){
             int mi0=4*(iid-1);
             ivec2 mi=ivec2(mi0&1023,mi0>>10);          // 表也是 1024 宽铺的，跟 BTAB 一个套路
             vec4 i0=texelFetch(u_mins,mi,0),i1=texelFetch(u_mins,mi+ivec2(1,0),0),i2=texelFetch(u_mins,mi+ivec2(2,0),0);
-            vec3 O=i0.xyz,Eb=i1.xyz;
+            vec3 O=i0.xyz+vec3(float(u_off.x),0.0,float(u_off.y)),Eb=i1.xyz;   // MINS 存窗口局部原点，世界射线要加窗口偏移
             float vk=i2.z;                             // 每格切几刀：模型体素边长 = 1/vk 格
             int zo=int(i2.x),pw=int(i2.y);
             float tan=-1e30,taf=1e30,tbn=-1e30,tbf=1e30,tcn=-1e30,tcf=1e30;
@@ -619,7 +623,11 @@ void main(){
                 if(tj>FARFOG)break;
                 float bx=x0+tj*d.x,by=y0+tj*d.y,bz=z0+tj*d.z;
                 face=-1;
-                ix=int(floor(bx));iy=int(floor(by));iz=int(floor(bz));
+                // 出口轴踩在格面上，按边界整数落格；直接 floor(tf 处坐标) 会落回盒内/靠浮点误差落错格
+                if(taf<=tf+1e-5){if(face<0)face=0;int nb=(stx>0)?int(O.x+Eb.x):int(O.x);ix=(stx>0)?nb:(nb-1);bx=float(nb);}else{ix=int(floor(bx));}
+                if(tbf<=tf+1e-5){if(face<0)face=1;int nb=(sty>0)?int(O.y+Eb.y):int(O.y);iy=(sty>0)?nb:(nb-1);by=float(nb);}else{iy=int(floor(by));}
+                if(tcf<=tf+1e-5){if(face<0)face=2;int nb=(stz>0)?int(O.z+Eb.z):int(O.z);iz=(stz>0)?nb:(nb-1);bz=float(nb);}else{iz=int(floor(bz));}
+                if(face<0)face=0;
                 if(d.x!=0.0)t1x=tj+abs(float(ix+bx1)-bx)*tdx;
                 if(d.y!=0.0)t1y=tj+abs(float(iy+by1)-by)*tdy;
                 if(d.z!=0.0)t1z=tj+abs(float(iz+bz1)-bz)*tdz;
@@ -637,7 +645,7 @@ void main(){
                     if(d.z!=0.0)t16z=tj+abs(float(nb16z)-bz)*tdz;
                     e16=ray_box(ix,iy,iz);
                 }
-                tcell=tj;cg4=-1;
+                tcell=tj;cg4=-1;landed=true;     // 下一轮别再步进一格，直接把出口格送去底部判定
                 continue;
             }
         }else
