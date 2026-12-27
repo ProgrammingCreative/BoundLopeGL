@@ -18,6 +18,8 @@ Features
   4-cell / 16-cell distance-field pyramid
 - Per pixel: face-normal lighting + separate sky/block light channels (0..15 each) +
   corner-interpolated AO + texture atlas sampling
+- Per-block six-face textures: +X/-X/+Y/-Y/+Z/-Z can each use a different tile; legacy
+  top/side/bottom/tex keys fall back automatically, so old scenes keep working
 - Alpha-blended faces accumulate front to back and terminate early once opacity reaches 0.95
 - Output is one RGBA8 texture: RGB is color, A is hit distance / FARFOG, so fog depth comes free
 - Up to 32 dynamic SDF boxes with orientation and a face texture, intersected by the same ray
@@ -122,13 +124,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-release-v1.3.2.py scenes/demo    # that is the release file name
+    python BoundLopeGL-release-v1.4.0.py scenes/demo    # that is the release file name
     python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-release-v1.3.2.py
+    BoundLopeGL-release-v1.4.0.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -146,9 +148,9 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-release-v1.3.2.py scenes/demo_big
-    python BoundLopeGL-release-v1.3.2.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.3.2.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
+    python BoundLopeGL-release-v1.4.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.4.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.4.0.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
 
 By default the engine renders at 480x300 and the window only scales that up. To change the render
 resolution pass `--res W H` (W must be divisible by 8, H by 4, e.g. `--res 960 600`); the focal
@@ -168,13 +170,13 @@ never read at run time, one .py is still the whole program.
 So changing anything about rendering is three lines:
 
     # 1. edit shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.2.py     # 2. splice it into the engine
-    python BoundLopeGL-release-v1.3.2.py scenes/demo               # 3. run
+    python tools/embed_shader.py BoundLopeGL-release-v1.4.0.py     # 2. splice it into the engine
+    python BoundLopeGL-release-v1.4.0.py scenes/demo               # 3. run
 
 Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
 running the old copy. One command tells you where you stand:
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.2.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.4.0.py --check
 
 It compares without writing, exits with code 1 when the two disagree, and prints both line counts
 and SHA-256 hashes.
@@ -195,7 +197,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.2.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.4.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -306,7 +308,7 @@ as (z, y, x) internally).
     LIGHT    uint8  (128, 96, 128)   sky light, 0..15
     BLIGHT   uint8  (128, 96, 128)   block light, 0..15
     MACRO    int32  (8, 6, 8)        16^3 brick occupancy, 0 = empty, non-zero = something inside
-    TEXS     uint8  (N, 16, 16, 3)   texture atlas, 16x16 pixels per tile
+    TEXS     uint8  (N, 16, 16, 3)   texture atlas (6 layers per block), 16x16 pixels per tile
     TEXA     uint8  (N, 16, 16)      matching alpha
     S_FACE   uint8  (16, 16, 3)      one face texture; its center pixel colors the head of a
                                      dynamic box
@@ -318,10 +320,11 @@ as (z, y, x) internally).
     MODELS   uint8  (D, H, W)        every model's voxels stacked along z, value = palette index
     PAL      uint8  (rows, 256, 4)   palette, one row of 256 RGBA per model
 
-Each block occupies three consecutive layers of the atlas: layer = id * 3 + face, with the order
-the shader actually samples -- 0 = bottom, 1 = side, 2 = top. Up-facing surfaces sample layer 2
-(tface == 2 in the shader), so putting the top texture on layer 0 shows the bottom texture on
-every floor. TEXS needs at least (max block id + 1) * 3 layers.
+Each block occupies six consecutive layers of the atlas: layer = id * 6 + face, in the order
+the shader actually samples -- 0 = +X, 1 = -X, 2 = +Y (top), 3 = -Y (bottom), 4 = +Z, 5 = -Z.
+Every face can use its own texture. TEXS / TEXA need at least (max block id + 1) * 6 layers
+(air, id 0, also takes six transparent layers). Callers that pass TEXS / TEXA to the engine by
+hand must use this six-layer layout; load_scene reads blocks.json and handles the legacy keys.
 
 
 Block sizes
@@ -554,7 +557,7 @@ A scene is a folder. None of it needs Python:
 
     scenes/demo/
       scene.json     world source, camera, sun, switches
-      blocks.json    block table: id, name, textures, colour, light
+      blocks.json    block table: id, name, per-face textures, colour, light
       tex/*.png      textures, any size, resized to 16x16 with nearest-neighbour
       world.npy      optional: the world itself (a PNG heightmap or a generator also works)
       resource_pack/ optional: looks for dynamic voxels (appearance.json + models/*.vox)
@@ -600,12 +603,16 @@ blocks.json:
 
     {"blocks": [
       {"id": 1, "name": "stone", "tex": "tex/stone.png"},
-      {"id": 3, "name": "grass", "top": "tex/grass_top.png",
-                                 "side": "tex/grass_side.png", "bottom": "tex/dirt.png"},
+      {"id": 3, "name": "grass", "+y": "tex/grass_top.png", "-y": "tex/dirt.png",
+                                 "+x": "tex/grass_side.png", "-x": "tex/grass_side.png",
+                                 "+z": "tex/grass_side.png", "-z": "tex/grass_side.png"},
       {"id": 4, "name": "torch", "color": [255, 214, 120], "light": 14}]}
 
-    tex                  a single texture for all three faces
-    top / side / bottom  per-face textures; a missing one falls back to tex, then to color
+    +x / -x / +y / -y / +z / -z  per-face textures (+X, -X, +Y top, -Y bottom, +Z, -Z)
+    tex                  a single texture shared by all six faces
+    top / side / bottom  legacy three-face keys, still accepted: a missing +y uses top,
+                         a missing -y uses bottom, missing side faces use side; then tex,
+                         then color
     color                [r, g, b], used when no texture is given
     light                0..15 block-light emission
     size                 block edge length in cells, 1..32, default 1 (see Block sizes)

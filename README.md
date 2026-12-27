@@ -14,6 +14,7 @@ BoundLopeGL
 - 4³ 掩码打成 64 位整数，整张表 192 KB 常驻 L2；每个工作组把附近 4×4×4 窗口预载进共享内存
 - 两种可选的安全跳跃：SDF 距离场（chamfer 1/√2/√3 两遍扫描）、4 格/16 格距离场金字塔
 - 逐像素：面法线光照 + 天光/方块光双通道（各 0..15）+ 角点插值 AO + 贴图集采样
+- 方块六面独立贴图：+X/-X/+Y/-Y/+Z/-Z 各自一张图；旧的 top/side/bottom/tex 自动兜底，旧场景不用改
 - 透明面按距离累加 alpha，累积不透明度到 0.95 提前收束
 - 输出一张 RGBA8 纹理：RGB 是颜色，A 是命中距离 / FARFOG，雾深白送
 - 最多 32 个带朝向、带面部贴图的可动 SDF 盒，走同一条射线求交
@@ -111,13 +112,13 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-release-v1.3.2.py scenes/demo    # 发行版就叫这个
+    python BoundLopeGL-release-v1.4.0.py scenes/demo    # 发行版就叫这个
     python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-release-v1.3.2.py
+    BoundLopeGL-release-v1.4.0.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -134,9 +135,9 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-release-v1.3.2.py scenes/demo_big
-    python BoundLopeGL-release-v1.3.2.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.3.2.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
+    python BoundLopeGL-release-v1.4.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.4.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.4.0.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
 
 引擎默认按 480×300 渲染，窗口只是把它放大；想改渲染分辨率就加 `--res 宽 高`（宽要能被 8 整除、
 高要能被 4 整除，比如 `--res 960 600`），FOV 会按新宽度自动重算焦距，画面比例不变。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的
@@ -152,12 +153,12 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 所以改渲染的流程是三行：
 
     # 1. 编辑 shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.2.py     # 2. 同步进引擎文件
-    python BoundLopeGL-release-v1.3.2.py scenes/demo               # 3. 跑
+    python tools/embed_shader.py BoundLopeGL-release-v1.4.0.py     # 2. 同步进引擎文件
+    python BoundLopeGL-release-v1.4.0.py scenes/demo               # 3. 跑
 
 改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.3.2.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.4.0.py --check
 
 它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
 
@@ -174,7 +175,7 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.3.2.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.4.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -274,7 +275,7 @@ release()
     LIGHT    uint8  (128, 96, 128)   天光 0..15
     BLIGHT   uint8  (128, 96, 128)   方块光 0..15
     MACRO    int32  (8, 6, 8)        16³ 粗盒占用，0 = 空，非 0 = 盒里有东西
-    TEXS     uint8  (N, 16, 16, 3)   贴图集，一格 16×16
+    TEXS     uint8  (N, 16, 16, 3)   贴图集（每块 6 层），一格 16×16
     TEXA     uint8  (N, 16, 16)      对应 alpha
     S_FACE   uint8  (16, 16, 3)      单张面部贴图，取中心像素给可动盒的头上色
     BID      uint16 (128, 96, 128)   这一格归哪个自定义方块，0 = 普通格
@@ -285,9 +286,10 @@ release()
     MODELS   uint8  (D, H, W)        所有模型的体素沿 z 堆起来，值 = 调色板索引，0 = 空
     PAL      uint8  (rows, 256, 4)   调色板，一个模型一行 256 个 RGBA
 
-每个方块占连续 3 层：层号 = id * 3 + face，面的顺序按着色器真正采样的来——
-0 = 底面、1 = 侧面、2 = 顶面。朝上的面取样的是第 2 层（着色器里 tface == 2），
-所以把顶面贴图放到第 0 层，地面上铺的就全是底面贴图。TEXS 至少要 (最大 id + 1) * 3 层。
+每个方块占连续 6 层：层号 = id * 6 + face，面的顺序按着色器真正采样的来——
+0 = +X、1 = -X、2 = +Y（顶）、3 = -Y（底）、4 = +Z、5 = -Z。
+每个面可以单独给图；TEXS / TEXA 至少要 (最大 id + 1) * 6 层（空气 id 0 也占 6 层透明）。
+直接手工传 TEXS / TEXA 给引擎的调用方要按这个六层布局来；load_scene 读 blocks.json 会自动兼容旧写法。
 
 
 方块大小
@@ -519,12 +521,15 @@ blocks.json：
 
     {"blocks": [
       {"id": 1, "name": "stone", "tex": "tex/stone.png"},
-      {"id": 3, "name": "grass", "top": "tex/grass_top.png",
-                                 "side": "tex/grass_side.png", "bottom": "tex/dirt.png"},
+      {"id": 3, "name": "grass", "+y": "tex/grass_top.png", "-y": "tex/dirt.png",
+                                 "+x": "tex/grass_side.png", "-x": "tex/grass_side.png",
+                                 "+z": "tex/grass_side.png", "-z": "tex/grass_side.png"},
       {"id": 4, "name": "torch", "color": [255, 214, 120], "light": 14}]}
 
-    tex                  三个面共用一张贴图
-    top / side / bottom  分面贴图；哪面没给就退回 tex，再退回 color
+    +x / -x / +y / -y / +z / -z  六个面各自贴图（+X、-X、+Y 顶、-Y 底、+Z、-Z）
+    tex                  六个面共用一张贴图
+    top / side / bottom  旧的三面写法，仍兼容：+y 没写用 top，-y 没写用 bottom，
+                         四个侧面没写用 side；然后退回 tex，最后退回 color
     color                [r, g, b]，没有贴图时用
     light                0..15 的发光等级
     size                 边长，浮点，默认 1；可以是 1.5，也可以是 [2, 1.5, 3]，见「方块大小」

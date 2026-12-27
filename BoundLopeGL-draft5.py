@@ -36,6 +36,8 @@
 一张浮点表，每块两个纹素——偶数行是原点 xyz，奇数行是三轴边长 xyz。着色器读到编号就去表里取盒子，
 跟盒子求交，所以 1.5 的块真的画 1.5（四周留 0.5 的缝），4 的块真的跨 4 格。占的格子数固定是 ceil(边长)，
 只有整块同一 id 才合并。没有 size 的场景 BID 全 0，走原来的格子路径，开销只是一次纹理读 + 一次比较。
+方块贴图：每块 6 层，按面给图：+x/-x/+y/-y/+z/-z 对应 +X/-X/+Y(顶)/-Y(底)/+Z/-Z 六个面；旧写法
+top/side/bottom/tex 仍兼容（+y→top、-y→bottom、四个侧面→side，再退回 tex/color），旧场景不用改。
 
 模型实例：导 .vox，方块之外还能画任意形状。"塞进一格的小模型"和"跨多格的大模型"是同一套机制，
 区别只在每格塞几个模型体素：k 等于模型边长就是任意形状的体素（1 小号 = 1/k 格），k 小于边长就是
@@ -52,7 +54,7 @@ CPU 每帧算 3×3 旋转矩阵交给着色器，着色器把射线绕模型中�
 和颜色；主循环里只有一句 if，三个跳跃开关一行都不用改。整条分支在编译期可剥离，没有动态实例时零成本。
 
 【怎么用】
-    python BoundLopeGL-release-v1.3.2.py scenes/demo                # 直接开窗口跑，要 pygame-ce
+    python BoundLopeGL-release-v1.4.0.py scenes/demo                # 直接开窗口跑，要 pygame-ce
     eng=BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE)   # ctx 要 require=430
     eng.sync(W3D,LIGHT,BLIGHT,MACRO)                              # 只在世界真变了才调
     eng.render((cx,cy,cz),yaw,pitch,OX,OZ,LD,sheep,AO_ON,SKIP16,FL)
@@ -868,8 +870,8 @@ void main(){
                 if(stz<0)u=1.0-u;
             }
         }
-        int tface=((face==1&&ny==-1)?0:((face==1&&ny==1)?2:1));
-        int bl=int(vid)*3+tface;
+        int tface=face*2+((((face==0)?nx:((face==1)?ny:nz))<0)?1:0);   // 六面：0=+X,1=-X,2=+Y,3=-Y,4=+Z,5=-Z
+        int bl=int(vid)*6+tface;
         float lodf=0.0;
         if(u_mip!=0){
             // 每像素的射线锥在命中点覆盖世界宽度 t/fl；再除入射角余弦换成表面上的步长
@@ -1258,7 +1260,7 @@ class BoundLopeGL:
 # ================= 外部数据层：改地形/换贴图靠改文件，不靠改代码 =================
 # 上面的引擎本体一行没动，这一层只干一件事：把"人写的素材"翻成引擎要的那几个数组。
 #   scene.json   世界来源、相机、太阳、开关
-#   blocks.json  方块表：id / 名字 / 贴图 / 颜色 / 发光等级
+#   blocks.json  方块表：id / 名字 / 六面贴图 / 颜色 / 发光等级
 #   tex/*.png    贴图，尺寸随意，进来统一缩到 16x16（最近邻，不糊）
 # 用法：
 #   b=load_scene('scenes/demo');eng=make_engine(ctx,b)
@@ -1285,8 +1287,9 @@ def _png(path,size=16):        # 读成 (h,w,4) uint8；size=None 就保留原�
 
 def load_atlas(base,blocks=None):
     """blocks.json + PNG → TEXS/TEXA/S_FACE。
-    层号 id*3+f，f 的顺序按着色器实际采样的顺序来：0=底、1=侧、2=顶。
-    （着色器里朝上的面取 tface=2，所以顶面贴图必须放第 2 层，别按常识放第 0 层。）"""
+    层号 id*6+f，f 的顺序按着色器实际采样的顺序来：0=+X、1=-X、2=+Y(顶)、3=-Y(底)、4=+Z、5=-Z。
+    每面可用 +x/-x/+y/-y/+z/-z 单独指定；没写按旧字段兜底：+y→top、-y→bottom、四个侧面→side，
+    再退回 tex，最后用 color。旧的三面 blocks.json 不用改。"""
     if blocks is None:
         p=os.path.join(base,'blocks.json')
         blocks=json.load(open(p,encoding='utf-8-sig')) if os.path.exists(p) else {}
@@ -1294,19 +1297,19 @@ def load_atlas(base,blocks=None):
     tab={}
     for i,e in enumerate(lst):tab[int(e.get('id',i+1))]=e
     nid=(max(tab)+1) if tab else 1
-    TEXS=np.zeros((nid*3,16,16,3),np.uint8);TEXA=np.zeros((nid*3,16,16),np.uint8)   # id 0 = 空气，整层留透明
+    TEXS=np.zeros((nid*6,16,16,3),np.uint8);TEXA=np.zeros((nid*6,16,16),np.uint8)   # id 0 = 空气，整层留透明
     emis={};names={}
     for bid,e in sorted(tab.items()):
         names[bid]=e.get('name','block%d'%bid)
         if int(e.get('light',0))>0:emis[bid]=int(e['light'])
         col=tuple(e.get('color') or _PALETTE[bid%len(_PALETTE)])
-        for f,key in enumerate(('bottom','side','top')):      # 顺序别动：跟 tface 对齐
-            src=e.get(key) or e.get('tex')
+        for f,(key,old) in enumerate(zip(('+x','-x','+y','-y','+z','-z'),('side','side','top','bottom','side','side'))):   # 顺序别动：跟 tface 对齐
+            src=e.get(key) or e.get(old) or e.get('tex')
             if src:
                 a=_png(os.path.join(base,src))
-                TEXS[bid*3+f]=a[:,:,:3];TEXA[bid*3+f]=a[:,:,3]
+                TEXS[bid*6+f]=a[:,:,:3];TEXA[bid*6+f]=a[:,:,3]
             else:
-                TEXS[bid*3+f]=col;TEXA[bid*3+f]=255
+                TEXS[bid*6+f]=col;TEXA[bid*6+f]=255
     sf=blocks.get('face') if isinstance(blocks,dict) else None
     S_FACE=_png(os.path.join(base,sf))[:,:,:3] if sf else np.full((16,16,3),235,np.uint8)
     return TEXS,TEXA,S_FACE,emis,names

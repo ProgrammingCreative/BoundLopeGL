@@ -691,8 +691,8 @@ void main(){
                 if(stz<0)u=1.0-u;
             }
         }
-        int tface=((face==1&&ny==-1)?0:((face==1&&ny==1)?2:1));
-        int bl=int(vid)*3+tface;
+        int tface=face*2+((((face==0)?nx:((face==1)?ny:nz))<0)?1:0);   // 六面：0=+X,1=-X,2=+Y,3=-Y,4=+Z,5=-Z
+        int bl=int(vid)*6+tface;
         float lodf=0.0;
         if(u_mip!=0){
             // 每像素的射线锥在命中点覆盖世界宽度 t/fl；再除入射角余弦换成表面上的步长
