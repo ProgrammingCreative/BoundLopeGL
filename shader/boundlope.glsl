@@ -59,17 +59,21 @@ uniform vec4  u_sh[32];
 uniform uint  u_ntiles,u_ntx,u_batch,u_wg;   // v1.3 持久线程：总 tile 数、每行 tile 数、每次抢多少 tile、发射的工作组数
 
 const int RW=480,RH=300,WX=128,WY=96,WZ=128;
+const int GX=8,GY=6,GZ=8;
+const int MX=32,MY=24,MZ=32;
 const float FARFOG=80.0;
+const float FOG0=52.0,FOGK=0.083;
+const int MAXIT=128;
 
 shared uvec2 sh_m4[64];        // 相机所在块 ±2 的 4x4x4 块掩码，一个 tile 的 32 个像素共用同一份
 shared int sh_bx,sh_by,sh_bz;   // 窗口原点块坐标，拆三个 int：shared 里的 ivec3 是 16 字节对齐，Intel 驱动上容易错位
 shared uint sh_batch;           // 本工作组这一轮抢到的起始 tile 号
 
 uvec2 block_mask(int qx,int qy,int qz){          // 块坐标查掩码：窗口内走 LDS，出窗口才回 SSBO
-    if(qx<0||qx>=32||qy<0||qy>=24||qz<0||qz>=32)return uvec2(0u,0u);
+    if(qx<0||qx>=MX||qy<0||qy>=MY||qz<0||qz>=MZ)return uvec2(0u,0u);
     int lx=qx-sh_bx,ly=qy-sh_by,lz=qz-sh_bz;
     if(lx>=0&&lx<4&&ly>=0&&ly<4&&lz>=0&&lz<4)return sh_m4[lx+4*ly+16*lz];   // 必须跟上面载入时的 k 拆分同序
-    return m4[(qx*24+qy)*32+qz];
+    return m4[(qx*MY+qy)*MZ+qz];
 }
 
 bool solid_cell(int x,int y,int z){
@@ -106,7 +110,7 @@ bool ray_box(int ix,int iy,int iz){
     int gx=(ix-u_off.x)>>4;
     int gy=iy>>4;
     int gz=(iz-u_off.y)>>4;
-    if(gx<0||gx>=8||gy<0||gy>=6||gz<0||gz>=8)return true;
+    if(gx<0||gx>=GX||gy<0||gy>=GY||gz<0||gz>=GZ)return true;
     return texelFetch(u_macro,ivec3(gz,gy,gx),0).r==0;
 }
 
@@ -118,7 +122,7 @@ void main(){
     for(int k=tid;k<64;k+=32){
         int lx=k&3,ly=(k>>2)&3,lz=k>>4;   // k=lx+4*ly+16*lz，每层 16 个槽，别写成 k>>3
         int qx=sh_bx+lx,qy=sh_by+ly,qz=sh_bz+lz;
-        sh_m4[k]=(qx>=0&&qx<32&&qy>=0&&qy<24&&qz>=0&&qz<32)?m4[(qx*24+qy)*32+qz]:uvec2(0u,0u);
+        sh_m4[k]=(qx>=0&&qx<MX&&qy>=0&&qy<MY&&qz>=0&&qz<MZ)?m4[(qx*MY+qy)*MZ+qz]:uvec2(0u,0u);
     }
     barrier();                                   // 必须整组都到齐；掩码一个工作组只搬一次，整帧复用
 
@@ -327,7 +331,7 @@ void main(){
     if(d.z!=0.0)t4z=abs(float(u_off.y+((g4z+bz1)<<2))-z0)*tdz;
 
     float acc_r=0.0,acc_g=0.0,acc_b=0.0,acc_a=0.0;
-    float tmin=80.0;
+    float tmin=FARFOG;
     float tcell=0.0;
     int face=0;
     int cg4=-1;uvec2 cm4=uvec2(0u,0u);
@@ -336,11 +340,11 @@ void main(){
     bool landed=false;                            // 静态实例 miss 落到包围盒出口格：下一轮跳过步进，直接判这一格
     int lbid=-1;                                  // 上一个贴过的自定义方块，跨多格的块只在最外面贴一次
 
-    for(int it=0;it<128;it++){
+    for(int it=0;it<MAXIT;it++){
         steps=it+1;
         if(cg4<0){                                     // 只有跨块/跳跃后掩码才作废重取；同一块内的单格步进不再每步重算 qi0
             int cqx=ix-u_off.x,cqy=iy,cqz=iz-u_off.y;
-            cg4=((cqx>>2)*24+(cqy>>2))*32+(cqz>>2);
+            cg4=((cqx>>2)*MY+(cqy>>2))*MZ+(cqz>>2);
             cm4=block_mask(cqx>>2,cqy>>2,cqz>>2);
         }
         if(!landed&&u_skip!=0&&e16){
@@ -538,7 +542,7 @@ void main(){
                 blk=float(texelFetch(u_blight,ivec3(oz-u_off.y,oy,ox-u_off.x),0).r);
             }
             br*=0.45+0.55*(max(sky,blk)/15.0);
-            float fog=(dvt-52.0)*0.083;
+            float fog=(dvt-FOG0)*FOGK;
             if(fog<0.0)fog=0.0;else if(fog>1.0)fog=1.0;
             float r2=dcol.x*br*(1.0-fog)+140.0*fog;
             float g2=dcol.y*br*(1.0-fog)+200.0*fog;
@@ -552,7 +556,7 @@ void main(){
 
         int qx=ix-u_off.x,qy=iy,qz=iz-u_off.y;
         if(qy<0||qy>=WY||qx<0||qx>=WX||qz<0||qz>=WZ){cg4=-1;continue;}
-        int qi=((qx>>2)*24+(qy>>2))*32+(qz>>2);
+        int qi=((qx>>2)*MY+(qy>>2))*MZ+(qz>>2);
         if(qi!=cg4){cg4=qi;cm4=block_mask(qx>>2,qy>>2,qz>>2);}    // 块掩码先查 LDS
         int qb=(qx&3)+4*(qy&3)+16*(qz&3);
         if((((qb<32)?cm4.x:cm4.y)>>uint(qb&31)&1u)==0u)continue;
@@ -751,7 +755,7 @@ void main(){
         }
         if(vid==18u){br=1.0;r=255.0;g=150.0;b=40.0;}
         else if(vid==17u){br=1.0;r=min(255.0,r+40.0);g=min(255.0,g+20.0);}
-        float fog=(t-52.0)*0.083;
+        float fog=(t-FOG0)*FOGK;
         if(fog<0.0)fog=0.0;else if(fog>1.0)fog=1.0;
         float r2=r*br*(1.0-fog)+140.0*fog;
         float g2=g*br*(1.0-fog)+200.0*fog;
@@ -775,7 +779,7 @@ void main(){
     if(acc_a<0.01)col=vec3(140.0,200.0,245.0);
     else col=vec3(acc_r,acc_g,acc_b)/acc_a;
     col=clamp(floor(col),0.0,255.0);
-    if(acc_a<0.01){col=vec3(140.0,200.0,245.0);tmin=80.0;}
+    if(acc_a<0.01){col=vec3(140.0,200.0,245.0);tmin=FARFOG;}
             imageStore(img_out,ivec2(px,py),vec4(col/255.0,tmin/FARFOG));
         }
         barrier();                               // 整组都读完 sh_batch 再抢下一批

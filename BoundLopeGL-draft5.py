@@ -54,7 +54,7 @@ CPU 每帧算 3×3 旋转矩阵交给着色器，着色器把射线绕模型中�
 和颜色；主循环里只有一句 if，三个跳跃开关一行都不用改。整条分支在编译期可剥离，没有动态实例时零成本。
 
 【怎么用】
-    python BoundLopeGL-release-v1.4.0.py scenes/demo                # 直接开窗口跑，要 pygame-ce
+    python BoundLopeGL-release-v1.5.0.py scenes/demo                # 直接开窗口跑，要 pygame-ce
     eng=BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE)   # ctx 要 require=430
     eng.sync(W3D,LIGHT,BLIGHT,MACRO)                              # 只在世界真变了才调
     eng.render((cx,cy,cz),yaw,pitch,OX,OZ,LD,sheep,AO_ON,SKIP16,FL)
@@ -66,9 +66,11 @@ CPU 每帧算 3×3 旋转矩阵交给着色器，着色器把射线绕模型中�
 用硬件过滤）。着色器命中后按“像素张角 x 命中距离 / 入射角余弦 / 该面世界边长”算 LOD，texelFetch 到对应层并
 在两级之间线性混合（三线性）。默认开；scene.json 的 render.mip=false 或 eng.mip=0 关闭，关掉时与旧版逐位一致。
 
-世界尺寸是写死的 128x96x128，着色器里 const 定义；渲染分辨率默认 480x300，可以按实例改：
-BoundLopeGL(...,rw=,rh=) 或命令行 --res RW RH（宽须整除 8、高须整除 4，引擎会把着色器里那行
-const int 换成对应值）。__init__ 会先检查世界尺寸和分辨率对不对，不对直接报错，免得默默画歪。
+世界尺寸三轴各自 1..1024：.npy 按数组形状，生成器/高度图在 scene.json 的 world.size 写 [X,Y,Z]，
+旧场景不写就是 128x96x128。内部每轴补齐到 16 的倍数（补出来的是空气），逻辑边界按真实尺寸。
+视距 1..1024、默认 80：scene.json 的 render.view_dist、BoundLopeGL(...,view_dist=) 或命令行
+--view-dist N。渲染分辨率默认 480x300，可以按实例传 rw=/rh= 或命令行 --res RW RH（宽须整除 8、
+高须整除 4）。世界尺寸、视距、分辨率都在编译着色器前注入 const，不合法直接报错。
 调度：固定发射 wg 个持久工作组（默认 256），每组循环从全局队列抢 8x4 tile，最后退出的组自复位计数器。
 """
 import math
@@ -84,14 +86,31 @@ try:
 except Exception:
     moderngl=None
 
-WX,WY,WZ=128,96,128        # 世界尺寸（格），跟  VIEW_C*CHUNK / WY 一致
+WX,WY,WZ=128,96,128        # 默认世界尺寸（格）；自定义场景按 .npy 形状或 world.size 来，三轴 1..1024
 RW,RH=480,300              # 默认渲染分辨率（宽要整除 8、高要整除 4）；可用 --res 或 BoundLopeGL(rw=,rh=) 改
-FARFOG=80.0                # 最远命中距离，alpha 通道存 tmin/FARFOG，宿主解码时乘 80 回来
+FARFOG=80.0                # 默认最远命中距离；自定义用 view_dist（1..1024），alpha 存 tmin/view_dist
+_WORLD_MAX=1024            # 世界单轴尺寸上限、视距上限
+_DEFAULT_WS=(WX,WY,WZ)     # 旧场景没写尺寸时的默认世界大小
 
-def _pack_m4(W3D):      # 4x4x4 一块一个 uint64 位掩码：bit=lx+4*ly+16*lz，bit0 放第一个格子
-    a=(W3D!=0).reshape(32,4,24,4,32,4).transpose(0,2,4,5,3,1).reshape(32,24,32,64)
+def _check_ws(shape):      # 世界尺寸校验：三轴 1..1024；返回 int 三元组
+    sh=tuple(int(v) for v in shape)
+    if len(sh)!=3 or any(v<1 or v>_WORLD_MAX for v in sh):
+        raise ValueError('世界尺寸 %r 不合法：三轴都要在 1..%d 之间'%(sh,_WORLD_MAX))
+    return sh
+def _pad16(n):return (int(n)+15)//16*16
+def _pad_dims(ws):return tuple(_pad16(v) for v in ws)     # 内部补齐到 16 的倍数，宏盒/4³掩码/SDF金字塔都整除
+def _pad_arr(a,ps,fill=0):      # 逻辑尺寸数组 → 补齐数组（补出来的格子按空气/0）
+    a=np.asarray(a);ps=tuple(ps)
+    if a.shape==ps:return a
+    out=np.full(ps,fill,dtype=a.dtype)
+    out[:a.shape[0],:a.shape[1],:a.shape[2]]=a
+    return out
+
+def _pack_m4(W3D):      # 4x4x4 一块一个 uint64 位掩码：bit=lx+4*ly+16*lz，bit0 放第一个格子；W3D 要已补齐到 4 的倍数
+    X,Y,Z=W3D.shape;mx,my,mz=X//4,Y//4,Z//4
+    a=(W3D!=0).reshape(mx,4,my,4,mz,4).transpose(0,2,4,5,3,1).reshape(mx,my,mz,64)
     p=np.packbits(a,axis=-1,bitorder='little')
-    return np.ascontiguousarray(p).view(np.uint64).reshape(32,24,32)
+    return np.ascontiguousarray(p).view(np.uint64).reshape(mx,my,mz)
 
 # ===== SDF（到最近实体的距离）=====
 # 射线在距离场上每步能安全跳 d 格，步数直接按比例掉。用的是 chamfer 1/√2/√3 两遍扫描：
@@ -238,17 +257,21 @@ uniform vec4  u_sh[32];
 uniform uint  u_ntiles,u_ntx,u_batch,u_wg;   // v1.3 持久线程：总 tile 数、每行 tile 数、每次抢多少 tile、发射的工作组数
 
 const int RW=480,RH=300,WX=128,WY=96,WZ=128;
+const int GX=8,GY=6,GZ=8;
+const int MX=32,MY=24,MZ=32;
 const float FARFOG=80.0;
+const float FOG0=52.0,FOGK=0.083;
+const int MAXIT=128;
 
 shared uvec2 sh_m4[64];        // 相机所在块 ±2 的 4x4x4 块掩码，一个 tile 的 32 个像素共用同一份
 shared int sh_bx,sh_by,sh_bz;   // 窗口原点块坐标，拆三个 int：shared 里的 ivec3 是 16 字节对齐，Intel 驱动上容易错位
 shared uint sh_batch;           // 本工作组这一轮抢到的起始 tile 号
 
 uvec2 block_mask(int qx,int qy,int qz){          // 块坐标查掩码：窗口内走 LDS，出窗口才回 SSBO
-    if(qx<0||qx>=32||qy<0||qy>=24||qz<0||qz>=32)return uvec2(0u,0u);
+    if(qx<0||qx>=MX||qy<0||qy>=MY||qz<0||qz>=MZ)return uvec2(0u,0u);
     int lx=qx-sh_bx,ly=qy-sh_by,lz=qz-sh_bz;
     if(lx>=0&&lx<4&&ly>=0&&ly<4&&lz>=0&&lz<4)return sh_m4[lx+4*ly+16*lz];   // 必须跟上面载入时的 k 拆分同序
-    return m4[(qx*24+qy)*32+qz];
+    return m4[(qx*MY+qy)*MZ+qz];
 }
 
 bool solid_cell(int x,int y,int z){
@@ -285,7 +308,7 @@ bool ray_box(int ix,int iy,int iz){
     int gx=(ix-u_off.x)>>4;
     int gy=iy>>4;
     int gz=(iz-u_off.y)>>4;
-    if(gx<0||gx>=8||gy<0||gy>=6||gz<0||gz>=8)return true;
+    if(gx<0||gx>=GX||gy<0||gy>=GY||gz<0||gz>=GZ)return true;
     return texelFetch(u_macro,ivec3(gz,gy,gx),0).r==0;
 }
 
@@ -297,7 +320,7 @@ void main(){
     for(int k=tid;k<64;k+=32){
         int lx=k&3,ly=(k>>2)&3,lz=k>>4;   // k=lx+4*ly+16*lz，每层 16 个槽，别写成 k>>3
         int qx=sh_bx+lx,qy=sh_by+ly,qz=sh_bz+lz;
-        sh_m4[k]=(qx>=0&&qx<32&&qy>=0&&qy<24&&qz>=0&&qz<32)?m4[(qx*24+qy)*32+qz]:uvec2(0u,0u);
+        sh_m4[k]=(qx>=0&&qx<MX&&qy>=0&&qy<MY&&qz>=0&&qz<MZ)?m4[(qx*MY+qy)*MZ+qz]:uvec2(0u,0u);
     }
     barrier();                                   // 必须整组都到齐；掩码一个工作组只搬一次，整帧复用
 
@@ -506,7 +529,7 @@ void main(){
     if(d.z!=0.0)t4z=abs(float(u_off.y+((g4z+bz1)<<2))-z0)*tdz;
 
     float acc_r=0.0,acc_g=0.0,acc_b=0.0,acc_a=0.0;
-    float tmin=80.0;
+    float tmin=FARFOG;
     float tcell=0.0;
     int face=0;
     int cg4=-1;uvec2 cm4=uvec2(0u,0u);
@@ -515,11 +538,11 @@ void main(){
     bool landed=false;                            // 静态实例 miss 落到包围盒出口格：下一轮跳过步进，直接判这一格
     int lbid=-1;                                  // 上一个贴过的自定义方块，跨多格的块只在最外面贴一次
 
-    for(int it=0;it<128;it++){
+    for(int it=0;it<MAXIT;it++){
         steps=it+1;
         if(cg4<0){                                     // 只有跨块/跳跃后掩码才作废重取；同一块内的单格步进不再每步重算 qi0
             int cqx=ix-u_off.x,cqy=iy,cqz=iz-u_off.y;
-            cg4=((cqx>>2)*24+(cqy>>2))*32+(cqz>>2);
+            cg4=((cqx>>2)*MY+(cqy>>2))*MZ+(cqz>>2);
             cm4=block_mask(cqx>>2,cqy>>2,cqz>>2);
         }
         if(!landed&&u_skip!=0&&e16){
@@ -717,7 +740,7 @@ void main(){
                 blk=float(texelFetch(u_blight,ivec3(oz-u_off.y,oy,ox-u_off.x),0).r);
             }
             br*=0.45+0.55*(max(sky,blk)/15.0);
-            float fog=(dvt-52.0)*0.083;
+            float fog=(dvt-FOG0)*FOGK;
             if(fog<0.0)fog=0.0;else if(fog>1.0)fog=1.0;
             float r2=dcol.x*br*(1.0-fog)+140.0*fog;
             float g2=dcol.y*br*(1.0-fog)+200.0*fog;
@@ -731,7 +754,7 @@ void main(){
 
         int qx=ix-u_off.x,qy=iy,qz=iz-u_off.y;
         if(qy<0||qy>=WY||qx<0||qx>=WX||qz<0||qz>=WZ){cg4=-1;continue;}
-        int qi=((qx>>2)*24+(qy>>2))*32+(qz>>2);
+        int qi=((qx>>2)*MY+(qy>>2))*MZ+(qz>>2);
         if(qi!=cg4){cg4=qi;cm4=block_mask(qx>>2,qy>>2,qz>>2);}    // 块掩码先查 LDS
         int qb=(qx&3)+4*(qy&3)+16*(qz&3);
         if((((qb<32)?cm4.x:cm4.y)>>uint(qb&31)&1u)==0u)continue;
@@ -930,7 +953,7 @@ void main(){
         }
         if(vid==18u){br=1.0;r=255.0;g=150.0;b=40.0;}
         else if(vid==17u){br=1.0;r=min(255.0,r+40.0);g=min(255.0,g+20.0);}
-        float fog=(t-52.0)*0.083;
+        float fog=(t-FOG0)*FOGK;
         if(fog<0.0)fog=0.0;else if(fog>1.0)fog=1.0;
         float r2=r*br*(1.0-fog)+140.0*fog;
         float g2=g*br*(1.0-fog)+200.0*fog;
@@ -954,7 +977,7 @@ void main(){
     if(acc_a<0.01)col=vec3(140.0,200.0,245.0);
     else col=vec3(acc_r,acc_g,acc_b)/acc_a;
     col=clamp(floor(col),0.0,255.0);
-    if(acc_a<0.01){col=vec3(140.0,200.0,245.0);tmin=80.0;}
+    if(acc_a<0.01){col=vec3(140.0,200.0,245.0);tmin=FARFOG;}
             imageStore(img_out,ivec2(px,py),vec4(col/255.0,tmin/FARFOG));
         }
         barrier();                               // 整组都读完 sh_batch 再抢下一批
@@ -973,10 +996,26 @@ def _strip(src,tag):    # 把 //@<tag>_BEGIN@ ... //@<tag>_END@ 整段删掉：�
         src=src[:a]+src[b+len(e0):]
     return src
 
-def _build_src(ins,dyn,rw=RW,rh=RH):    # 按需要哪几块功能拼着色器：没实例时编出来的代码跟没这功能时逐字相同
-    src=GPU_CS
-    if int(rw)!=RW or int(rh)!=RH:          # 实例级渲染分辨率：只换 const 那一行，其余着色器源码不动
-        src=src.replace('const int RW=%d,RH=%d,'%(RW,RH),'const int RW=%d,RH=%d,'%(int(rw),int(rh)))
+def _build_src(ins,dyn,rw=RW,rh=RH,ws=(WX,WY,WZ),ps=None,view_dist=FARFOG):    # 按需要功能和引擎尺寸拼着色器
+    ws=_check_ws(ws);ps=_pad_dims(ws) if ps is None else tuple(int(v) for v in ps)
+    vd=float(view_dist)
+    if not (1.0<=vd<=_WORLD_MAX):raise ValueError('视距 %r 不合法：要在 1..%d 之间'%(view_dist,_WORLD_MAX))
+    if abs(vd-80.0)<1e-9:fog0,fogk,maxit=52.0,0.083,128                  # 默认视距 80 与原版逐字一致
+    else:fog0=vd*52.0/80.0;fogk=0.083*80.0/vd;maxit=max(128,int(math.ceil(vd*2.0)))
+    old='''const int RW=%d,RH=%d,WX=%d,WY=%d,WZ=%d;
+const int GX=%d,GY=%d,GZ=%d;
+const int MX=%d,MY=%d,MZ=%d;
+const float FARFOG=%r;
+const float FOG0=%r,FOGK=%r;
+const int MAXIT=%d;'''%(RW,RH,WX,WY,WZ,WX//16,WY//16,WZ//16,WX//4,WY//4,WZ//4,FARFOG,52.0,0.083,128)
+    new='''const int RW=%d,RH=%d,WX=%d,WY=%d,WZ=%d;
+const int GX=%d,GY=%d,GZ=%d;
+const int MX=%d,MY=%d,MZ=%d;
+const float FARFOG=%r;
+const float FOG0=%r,FOGK=%r;
+const int MAXIT=%d;'''%(int(rw),int(rh),ws[0],ws[1],ws[2],ps[0]//16,ps[1]//16,ps[2]//16,ps[0]//4,ps[1]//4,ps[2]//4,vd,fog0,fogk,maxit)
+    src=GPU_CS.replace(old,new)
+    if src==GPU_CS and new!=old:raise ValueError('着色器常量块没匹配上：检查 _build_src 和 shader/boundlope.glsl')
     if not ins:src=_strip(src,'INS')
     if not dyn:src=_strip(src,'DYN')
     if not (ins or dyn):src=_strip(src,'MOD')      # 模型纹理/调色板只有这两条路用得上
@@ -1012,8 +1051,11 @@ class BoundLopeGL:
     """兔跳引擎。ctx 是已建好的 moderngl 上下文（require=430）。"""
 
     def __init__(s,ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE,sdf=True,pyr=False,skip16=True,stat=False,BID=None,BTAB=None,IID=None,MINS=None,MODELS=None,PAL=None,
-                 DYNV=None,ENT=None,rw=None,rh=None,wg=None,mip=True):
-        if W3D.shape!=(WX,WY,WZ):raise ValueError('世界尺寸得是 %r，着色器里的 WX/WY/WZ 是 const 写死的'%((WX,WY,WZ),))
+                 DYNV=None,ENT=None,rw=None,rh=None,wg=None,mip=True,view_dist=FARFOG):
+        W3D=np.asarray(W3D)
+        s.ws=_check_ws(W3D.shape);s.ps=_pad_dims(s.ws)
+        s.view_dist=float(view_dist)
+        if not (1.0<=s.view_dist<=_WORLD_MAX):raise ValueError('视距 %r 不合法：要在 1..%d 之间'%(view_dist,_WORLD_MAX))
         s.rw=int(rw) if rw is not None else RW;s.rh=int(rh) if rh is not None else RH      # 渲染分辨率：默认 480x300，可按实例覆盖
         if s.rw<8 or s.rh<4 or s.rw%8 or s.rh%4:raise ValueError('渲染分辨率 %dx%d 不合法：宽要能被 8 整除、高要能被 4 整除（工作组 8x4）'%(s.rw,s.rh))
         s.ntx=s.rw//8;s.ntiles=s.ntx*(s.rh//4)                 # v1.3 持久线程：整屏 8x4 tile 总数、每行 tile 数
@@ -1025,21 +1067,32 @@ class BoundLopeGL:
         s.ins_on=IID is not None and bool(np.asarray(IID).size) and int(np.asarray(IID).max())>0   # 有实例才编实例分支
         s.dynv=DYNV or {}                                     # look → {朝向: (z偏移,调色板行,k,三轴世界尺寸)}
         s.dyn_on=bool(s.dynv)                                 # 没有 look 就整段动态分支都不编
-        s.prog=ctx.compute_shader(_build_src(s.ins_on,s.dyn_on,s.rw,s.rh))
+        px,py,pz=s.ps;mx,my,mz=px//4,py//4,pz//4;gx,gy,gz=px//16,py//16,pz//16
+        s.prog=ctx.compute_shader(_build_src(s.ins_on,s.dyn_on,s.rw,s.rh,ws=s.ws,ps=s.ps,view_dist=s.view_dist))
         rgba=np.ascontiguousarray(np.concatenate((TEXS,TEXA[...,None]),axis=3),dtype='u1')
         s.texn=int(rgba.shape[0])                            # 基础层数：mip 低层接在后面，层号=原层+lod*texn
         s.tex=ctx.texture_array((16,16,s.texn*5),4,_mip_layers(rgba),dtype='u1')   # 16→8→4→2→1 五级手工金字塔
         s.sface=ctx.texture((16,16),4,
             np.ascontiguousarray(np.concatenate((S_FACE,np.full((16,16,1),255,dtype=np.uint8)),axis=2),dtype='u1'),dtype='u1')
-        s.w3d=ctx.texture3d((WZ,WY,WX),1,W3D,dtype='u1')
-        bid=np.zeros(W3D.shape,np.uint16) if BID is None else np.ascontiguousarray(BID,dtype=np.uint16)
-        s.bid=ctx.texture3d((WZ,WY,WX),1,bid,dtype='u2')          # 每格属于哪个自定义方块，0=普通格（全 0 时零开销以外的行为）
+        def _chk(a,nm):
+            a=np.asarray(a)
+            if a.shape!=s.ws:raise ValueError('%s 的尺寸 %r 跟世界尺寸 %r 对不上'%(nm,a.shape,s.ws))
+            return a
+        w3=np.ascontiguousarray(_chk(W3D,'W3D'),dtype=np.uint8)
+        li=np.ascontiguousarray(_chk(LIGHT,'LIGHT'),dtype=np.uint8);bl=np.ascontiguousarray(_chk(BLIGHT,'BLIGHT'),dtype=np.uint8)
+        bid=np.zeros(s.ws,np.uint16) if BID is None else np.ascontiguousarray(_chk(BID,'BID'),dtype=np.uint16)
+        iid=np.zeros(s.ws,np.uint16) if IID is None else np.ascontiguousarray(_chk(IID,'IID'),dtype=np.uint16)
+        mac=np.asarray(MACRO)
+        if mac.shape!=(gx,gy,gz):raise ValueError('MACRO 的尺寸 %r 跟世界 %r 的粗盒表 %r 对不上（用 build_macro 生成）'%(mac.shape,s.ws,(gx,gy,gz)))
+        mac=np.ascontiguousarray(mac,dtype=np.int32)
+        s.w3dp=_pad_arr(w3,s.ps,0);s.lightp=_pad_arr(li,s.ps,0);s.blightp=_pad_arr(bl,s.ps,0)
+        s.bidp=_pad_arr(bid,s.ps,0);s.iidp=_pad_arr(iid,s.ps,0)
+        s.w3d=ctx.texture3d((pz,py,px),1,s.w3dp,dtype='u1')
+        s.bid=ctx.texture3d((pz,py,px),1,s.bidp,dtype='u2')          # 每格属于哪个自定义方块，0=普通格
         btab=np.zeros((1,1,4),np.float32) if BTAB is None else np.ascontiguousarray(BTAB,dtype=np.float32)
         if btab.ndim!=3:btab=btab.reshape(1,-1,4)
         s.btab=ctx.texture((btab.shape[1],btab.shape[0]),4,btab,dtype='f4')   # 方块表：(宽, 高)，每块两个纹素：原点 / 边长
-        s.iidn=np.zeros(W3D.shape,np.uint16) if IID is None else np.ascontiguousarray(IID,dtype=np.uint16)   # 每格属于第几个实例
-        if s.iidn.shape!=(WX,WY,WZ):raise ValueError('IID 尺寸得是 %r'%((WX,WY,WZ),))
-        s.iid=ctx.texture3d((WZ,WY,WX),1,s.iidn,dtype='u2')
+        s.iid=ctx.texture3d((pz,py,px),1,s.iidp,dtype='u2')
         s.minsn=np.zeros((1,4),np.float32) if MINS is None else np.ascontiguousarray(MINS,dtype=np.float32)
         if s.minsn.ndim!=3:s.minsn=s.minsn.reshape(1,-1,4)
         s.mins=ctx.texture((s.minsn.shape[1],s.minsn.shape[0]),4,s.minsn,dtype='f4')    # 实例表，(宽, 高)，每实例 4 个纹素
@@ -1053,26 +1106,27 @@ class BoundLopeGL:
         s.ents=[];s.beh={}                                   # 活着的动态实例；行为包里定义的模板
         s.t=0.0
         for e in (ENT or []):s.beh[e.get('name')]=e
-        s.nins=int(s.iidn.max()) if s.iidn.size else 0
-        s.occ=(W3D!=0)|(s.iidn!=0)                       # 占据图：地形和实例都算实体，跳过/距离场/粗盒全靠它
-        s.light=ctx.texture3d((WZ,WY,WX),1,LIGHT,dtype='u1')
-        s.blight=ctx.texture3d((WZ,WY,WX),1,BLIGHT,dtype='u1')
-        s.macro=ctx.texture3d((8,6,8),1,MACRO,dtype='i4')
-        s.sdf=_sdf_full(s.occ) if s.sdf_on else np.zeros(W3D.shape,dtype=np.float32)   # 距离场按占据图算：实例也是实体，不然射线会从模型里穿过
-        s.wprev=W3D.copy()                       # 上一版方块表，sync 时逐格比出改了哪几格
-        s.sdftex=ctx.texture3d((WZ,WY,WX),1,np.clip(s.sdf*(255.0/_SDF_CAP),0,255).astype(np.uint8),dtype='u1')
-        s.pyr4,s.pyr16=_pyr_build(s.sdf) if s.pyr_on else (np.zeros((32,24,32),np.float32),np.zeros((8,6,8),np.float32))
+        s.nins=int(s.iidp.max()) if s.iidp.size else 0
+        s.occ=(s.w3dp!=0)|(s.iidp!=0)                       # 占据图（补齐尺寸）：地形和实例都算实体
+        s.light=ctx.texture3d((pz,py,px),1,s.lightp,dtype='u1')
+        s.blight=ctx.texture3d((pz,py,px),1,s.blightp,dtype='u1')
+        s.macro=ctx.texture3d((gz,gy,gx),1,mac,dtype='i4')
+        s.sdf=_sdf_full(s.occ) if s.sdf_on else np.zeros(s.ps,np.float32)   # 距离场按占据图算：实例也是实体
+        s.wprev=s.w3dp.copy()                       # 上一版方块表，sync 时逐格比出改了哪几格
+        s.sdftex=ctx.texture3d((pz,py,px),1,np.clip(s.sdf*(255.0/_SDF_CAP),0,255).astype(np.uint8),dtype='u1')
+        s.pyr4,s.pyr16=_pyr_build(s.sdf) if s.pyr_on else (np.zeros((mx,my,mz),np.float32),np.zeros((gx,gy,gz),np.float32))
         s.pyr4tex=_pyr_tex(ctx,s.pyr4);s.pyr16tex=_pyr_tex(ctx,s.pyr16)   # 必须 u1=R8UI，默认建会变成 R8_UNORM
-        s.buf_m4=ctx.buffer(reserve=32*24*32*8,dynamic=True)              # 192KB 位掩码，全进 L2
+        s.buf_m4=ctx.buffer(reserve=mx*my*mz*8,dynamic=True)              # 4³ 位掩码，全进 L2
         s.buf_m4.bind_to_storage_buffer(1)
-        s.m4=np.zeros((32,24,32),dtype=np.uint64)
+        s.m4=np.zeros((mx,my,mz),dtype=np.uint64)
+        s.m4[:]=_pack_m4(s.occ);s.buf_m4.write(s.m4)
         s.buf_stat=ctx.buffer(np.zeros(8,dtype='u4').tobytes())           # 只在 stat 打开时被写
         s.buf_stat.bind_to_storage_buffer(2)
         s.buf_work=ctx.buffer(np.zeros(4,dtype='u4').tobytes())           # v1.3 持久线程队列：work[0]=tile 计数 work[1]=收工计数，着色器每帧自己清零
         s.buf_work.bind_to_storage_buffer(3)
         s._statn=0;s._statdone=False
         for t in (s.tex,s.sface,s.w3d,s.bid,s.btab,s.iid,s.mins,s.models,s.pal,s.dins,s.light,s.blight,s.sdftex,s.pyr4tex,s.pyr16tex):t.filter=(moderngl.NEAREST,moderngl.NEAREST)
-        s.img=ctx.texture((s.rw,s.rh),4)          # 输出：rgb=颜色 a=tmin/FARFOG。不能同时当 fbo 附件又当 image 写
+        s.img=ctx.texture((s.rw,s.rh),4)          # 输出：rgb=颜色 a=tmin/view_dist。不能同时当 fbo 附件又当 image 写
         s.img.filter=(moderngl.NEAREST,moderngl.NEAREST)
         _uni(s.prog,'u_w3d',0);_uni(s.prog,'u_light',1);_uni(s.prog,'u_blight',2);_uni(s.prog,'u_macro',3)
         _uni(s.prog,'u_tex',4);_uni(s.prog,'u_sface',5);_uni(s.prog,'u_sdf',6);_uni(s.prog,'u_pyr4',7);_uni(s.prog,'u_pyr16',8);_uni(s.prog,'u_bid',9);_uni(s.prog,'u_btab',10)
@@ -1084,37 +1138,47 @@ class BoundLopeGL:
         s.raw4=s.raw.reshape(s.rh,s.rw,4)
         s.out=np.empty((s.rw,s.rh,3),dtype=np.uint8)
         s.dep=np.empty((s.rw,s.rh),dtype=np.float32)
-        s.sync(W3D,LIGHT,BLIGHT,MACRO,BID,BTAB)      # 建好就把世界灌进去：块掩码 m4 全是 0 的话一帧也命中不了，别指望外面一定先调 sync
+        s._depscale=0.3137255 if abs(s.view_dist-80.0)<1e-9 else s.view_dist/255.0   # 默认 80 保留旧版精确常数
 
     def sync(s,W3D,LIGHT,BLIGHT,MACRO,BID=None,BTAB=None,IID=None):     # 只在世界真变了才调；纹理已是 (z,y,x) 布局，零转置直接写
-        s.w3d.write(W3D);s.light.write(LIGHT);s.blight.write(BLIGHT);s.macro.write(MACRO)
+        def _chk(a,nm):
+            a=np.asarray(a)
+            if a.shape!=s.ws:raise ValueError('%s 的尺寸 %r 跟世界尺寸 %r 对不上'%(nm,a.shape,s.ws))
+            return a
+        w3=np.ascontiguousarray(_pad_arr(_chk(W3D,'W3D').astype(np.uint8),s.ps,0))
+        li=np.ascontiguousarray(_pad_arr(_chk(LIGHT,'LIGHT').astype(np.uint8),s.ps,0))
+        bl=np.ascontiguousarray(_pad_arr(_chk(BLIGHT,'BLIGHT').astype(np.uint8),s.ps,0))
+        mac=np.asarray(MACRO);gx,gy,gz=s.ps[0]//16,s.ps[1]//16,s.ps[2]//16
+        if mac.shape!=(gx,gy,gz):raise ValueError('MACRO 的尺寸 %r 跟世界 %r 的粗盒表 %r 对不上（用 build_macro 生成）'%(mac.shape,s.ws,(gx,gy,gz)))
+        s.w3dp=w3;s.lightp=li;s.blightp=bl
+        s.w3d.write(w3);s.light.write(li);s.blight.write(bl);s.macro.write(np.ascontiguousarray(mac,dtype=np.int32))
         if BID is not None:
-            if BID.shape!=(WX,WY,WZ):raise ValueError('BID 尺寸得是 %r'%((WX,WY,WZ),))
-            s.bid.write(np.ascontiguousarray(BID,dtype=np.uint16))
+            b=np.ascontiguousarray(_pad_arr(_chk(BID,'BID').astype(np.uint16),s.ps,0));s.bidp=b;s.bid.write(b)
         if BTAB is not None:
             t2=np.ascontiguousarray(BTAB,dtype=np.float32)
             s.btab.write(t2 if t2.ndim==3 else t2.reshape(1,-1,4))
         if IID is not None:                 # 实例一般是静态的，改了整体重灌一次；顺带刷新 u_insn
             if not s.ins_on:raise ValueError('这个引擎建的时候没有实例，着色器里没编实例分支；要加实例请重新 make_engine')
-            s.iidn=np.ascontiguousarray(IID,dtype=np.uint16)
-            s.iid.write(s.iidn);s.nins=int(s.iidn.max()) if s.iidn.size else 0
-            _uni(s.prog,'u_insn',s.nins)
-        s.occ=(W3D!=0)|(s.iidn!=0)
+            ii=np.ascontiguousarray(_pad_arr(_chk(IID,'IID').astype(np.uint16),s.ps,0));s.iidp=ii;s.iid.write(ii)
+            s.nins=int(ii.max()) if ii.size else 0;_uni(s.prog,'u_insn',s.nins)
+        s.occ=(s.w3dp!=0)|(s.iidp!=0)
         s.m4[:]=_pack_m4(s.occ);s.buf_m4.write(s.m4)
         if s.sdf_on:                        # 只修动点附近的距离场；改太多就直接全图重算
-            ch=np.nonzero(W3D!=s.wprev)
+            ch=np.nonzero(s.w3dp!=s.wprev)
             n=len(ch[0])
             if n or IID is not None:
                 if n<=8 and s.nins==0:      # 有实例时补丁会漏掉实例的遮挡，直接全图重算，反正实例不会每帧动
                     for i in range(n):_sdf_patch(s.occ,s.sdf,int(ch[0][i]),int(ch[1][i]),int(ch[2][i]),_SDF_CAP)
                 else:
                     s.sdf[:]=_sdf_full(s.occ,_SDF_CAP)
-                s.wprev[:]=W3D
+                s.wprev[:]=s.w3dp
                 s.sdftex.write(np.clip(s.sdf*(255.0/_SDF_CAP),0,255).astype(np.uint8))
-                if s.pyr_on:                # 粗层跟着细层重建，量小（32x24x32 和 8x6x8）
+                if s.pyr_on:                # 粗层跟着细层重建
                     s.pyr4,s.pyr16=_pyr_build(s.sdf)
                     s.pyr4tex.write(np.clip(s.pyr4*(255.0/_SDF_CAP),0,255).astype(np.uint8))
                     s.pyr16tex.write(np.clip(s.pyr16*(255.0/_SDF_CAP),0,255).astype(np.uint8))
+        else:
+            s.wprev[:]=s.w3dp
 
     def render(s,cam,yaw,pitch,OX,OZ,LD,sheep,ao,skip,fl,dyn=None):
         p=s.prog
@@ -1207,7 +1271,7 @@ class BoundLopeGL:
         if look not in s.dynv:
             raise ValueError('没有这个动态实例 %r：行为包里没定义，资源包里也没有同名 look'%name)
         p=pos if pos is not None else d.get('spawn')
-        p=[float(v) for v in (p or (WX/2.0,WY/2.0,WZ/2.0))]
+        p=[float(v) for v in (p or tuple(v/2.0 for v in s.ws))]
         r=_rot_parse(rot if rot is not None else d.get('facing',0))
         m=motion if motion is not None else (d.get('motion') or {'type':'static'})
         sp=_rot_parse(spin if spin is not None else d.get('spin',0.0))
@@ -1248,7 +1312,7 @@ class BoundLopeGL:
         s.img.read_into(s.raw)              # 注意 GL 原点在左下，行 0 是画面底部
         np.copyto(s.out,s.raw4[:,:,:3].transpose(1,0,2))
         s.dep[:]=s.raw4[:,:,3].T
-        s.dep*=0.3137255                    # 80/255：alpha 存的是 tmin/FARFOG
+        s.dep*=s._depscale                  # 默认 80/255；自定义视距按 view_dist/255 解码
         return s.out
 
     def release(s):
@@ -1270,13 +1334,14 @@ class BoundLopeGL:
 import os,json
 
 _PALETTE=[(127,127,127),(96,160,64),(140,116,92),(168,168,168),(206,196,124),(178,92,72),(92,124,190),(110,196,196)]
-_ERR_SIZE='%s 的尺寸 %r 跟引擎写死的 %r 对不上。要么按引擎尺寸重新导出，要么按新尺寸改两处：本文件的 WX/WY/WZ ，以及着色器里那行 const int RW,RH,WX,WY,WZ（分辨率也要跟着改，还得整除 8 和 4）'
+_ERR_SIZE='%s 的尺寸 %r 跟世界尺寸 %r 对不上；世界尺寸由场景 world.size 或 .npy 形状决定（三轴 1..1024）'
 
-def build_macro(W3D,extra=None):          # 16³ 粗盒占用表：盒里有任何非空气就置 1，用户不用再手算这张 8x6x8
-    W3D=np.asarray(W3D)
-    if W3D.shape!=(WX,WY,WZ):raise ValueError(_ERR_SIZE%('W3D',W3D.shape,(WX,WY,WZ)))
+def build_macro(W3D,extra=None):          # 16³ 粗盒占用表（按补齐到 16 倍数的内部尺寸生成）
+    W3D=np.asarray(W3D);ws=_check_ws(W3D.shape);ps=_pad_dims(ws)
     a=(W3D!=0) if extra is None else ((W3D!=0)|(np.asarray(extra)!=0))
-    return a.reshape(WX//16,16,WY//16,16,WZ//16,16).any(axis=(1,3,5)).astype(np.int32)
+    if a.shape!=ws:raise ValueError(_ERR_SIZE%('extra',a.shape,ws))
+    a=_pad_arr(a.astype(bool),ps,False)
+    return a.reshape(ps[0]//16,16,ps[1]//16,16,ps[2]//16,16).any(axis=(1,3,5)).astype(np.int32)
 
 def _png(path,size=16):        # 读成 (h,w,4) uint8；size=None 就保留原尺寸
     try:from PIL import Image
@@ -1314,7 +1379,7 @@ def load_atlas(base,blocks=None):
     S_FACE=_png(os.path.join(base,sf))[:,:,:3] if sf else np.full((16,16,3),235,np.uint8)
     return TEXS,TEXA,S_FACE,emis,names
 
-_SMAX=32.0                   # 单块任一边长的上限（格）：世界高才 96，再大没意义
+_SMAX=32.0                   # 单块任一边长的上限（格）：再大还不如直接用模型实例
 
 def load_sizes(base,blocks=None):
     """blocks.json 的 size 字段 → {方块id: (sx,sy,sz)}，浮点，三轴可以各写各的。
@@ -1338,8 +1403,7 @@ def build_blocks(W3D,sizes=None):
     块占的格子数 = ceil(边长)：边长 1.5 就占 2 格，但只画 1.5，所以四周留 0.5 的缝；边长 2 正好铺满；
     边长 0.5 画出来是半个格子的块。这就是"真正改变大小"，跟只有贴图拉伸的整数方案不是一回事。
     合并规则跟以前一样：整块同一 id、没被更大的块占掉，才合并；合不了的格子退回普通格（编号 0）。"""
-    W3D=np.asarray(W3D)
-    if W3D.shape!=(WX,WY,WZ):raise ValueError(_ERR_SIZE%('W3D',W3D.shape,(WX,WY,WZ)))
+    W3D=np.asarray(W3D);WX,WY,WZ=_check_ws(W3D.shape)
     BID=np.zeros(W3D.shape,np.uint16)
     if not sizes:return BID,np.zeros((1,1,4),np.float32)
     ent=[]
@@ -1477,7 +1541,7 @@ def build_instances(W3D,models,insts,base='.',dyn=None):
               那份体素 + 每帧上传旋转矩阵，所以 rots 里要留 0°（默认就带）。
     静态实例之间、静态实例与地形之间都不许占同一格，加载时就报错——不把重叠留到运行时去比最小 t。
     动态实例不进世界网格，所以不挡光、不进距离场，也不受这些限制。"""
-    W3D=np.asarray(W3D)
+    W3D=np.asarray(W3D);WX,WY,WZ=_check_ws(W3D.shape)
     IID=np.zeros(W3D.shape,np.uint16)
     models=models or {}
     cache={};pals=[];palrow={};var={};order=[]
@@ -1627,23 +1691,25 @@ def _relax(L,iters=24):
 def build_light(W3D,emissive=None,extra=None):
     """天光 + 方块光（都是 0..15）。天光：头顶没挡就是 15，再横向衰减；方块光：从发光方块往外扩。
     extra 是额外的遮挡（模型实例）：模型也要挡天光，不然地下那块会比同一位置的方块亮一截。"""
-    W3D=np.asarray(W3D)
-    if W3D.shape!=(WX,WY,WZ):raise ValueError(_ERR_SIZE%('W3D',W3D.shape,(WX,WY,WZ)))
+    W3D=np.asarray(W3D);WX,WY,WZ=_check_ws(W3D.shape);ws=(WX,WY,WZ)
     solid=(W3D!=0) if extra is None else ((W3D!=0)|(np.asarray(extra)!=0))
+    if solid.shape!=ws:raise ValueError(_ERR_SIZE%('extra',solid.shape,ws))
     cum=np.maximum.accumulate(solid[:,::-1,:],axis=1)[:,::-1,:]     # cum[y]：这一格头上（含自己）有没有实体
     L=np.where((~solid)&(~cum),15,0)
     B=np.zeros(W3D.shape,np.int16)
     for k,v in (emissive or {}).items():B[W3D==int(k)]=int(v)
     return _relax(L),_relax(B)
 
-def _fill(H,body,surf):        # 高度图 → 体素：每列填到 H[x,z]，最上面一格换成 surf
+def _fill(H,body,surf,ws):        # 高度图 → 体素：每列填到 H[x,z]，最上面一格换成 surf；ws 是三轴格数
+    WX,WY,WZ=_check_ws(ws)
     H=np.clip(np.round(H).astype(np.int32),0,WY-1)
     W3D=np.where(np.arange(WY)[None,:,None]<=H[:,None,:],int(body),0).astype(np.uint8)
     if surf is not None:
         W3D[np.arange(WX)[:,None],H,np.arange(WZ)[None,:]]=int(surf)
     return W3D
 
-def _gen_world(spec):
+def _gen_world(spec,ws):
+    WX,WY,WZ=_check_ws(ws)
     g=str(spec.get('gen','flat')).lower();seed=int(spec.get('seed',1))
     body=int(spec.get('solid',1));surf=spec.get('surface')
     x=np.arange(WX)[:,None];z=np.arange(WZ)[None,:]
@@ -1652,7 +1718,7 @@ def _gen_world(spec):
         f1,f2=rng.uniform(0.05,0.12,2);p1,p2,p3,p4=rng.uniform(0,6.283,4)
         H=base+amp*(0.6*np.sin(x*f1+p1)*np.cos(z*f1+p2)+0.4*np.sin(x*f2+p3)*np.cos(z*f2+p4))
     else:H=np.full((WX,WZ),float(spec.get('top',12)))
-    W3D=_fill(H*np.ones((WX,WZ)),body,surf)
+    W3D=_fill(H*np.ones((WX,WZ)),body,surf,(WX,WY,WZ))
     if g=='caves':
         rng=np.random.default_rng(seed+1);p=rng.uniform(0,6.283,3)
         th=float(spec.get('threshold',0.55))
@@ -1661,25 +1727,32 @@ def _gen_world(spec):
         W3D[n>th]=0;W3D[:,0,:]=body                     # 挖洞，但保一层地基，别让世界漏底
     return W3D
 
-def load_world(spec,base='.'):
-    """三种来源：world.npy 直接读 / PNG 高度图 / gen 生成器。返回 uint8 (WX,WY,WZ)。"""
+def load_world(spec,base='.',size=None):
+    """三种来源：world.npy 直接读 / PNG 高度图 / gen 生成器。返回 uint8 (WX,WY,WZ)。
+    .npy 从数组形状取尺寸；生成器/高度图可在 world.size 写 [WX,WY,WZ]；旧场景缺省仍是 128×96×128。
+    三轴 1..1024；size 参数给直连调用者兜底，优先级低于 spec['size']。"""
     if isinstance(spec,str):spec={'source':spec}
-    src=spec.get('source')
+    src=spec.get('source');req=spec.get('size') if isinstance(spec,dict) else None
+    if req is None:req=size
+    if req is not None:req=_check_ws(req)
     if src and str(src).lower().endswith('.npy'):
         W3D=np.load(os.path.join(base,src)).astype(np.uint8)
-        if W3D.shape!=(WX,WY,WZ):raise ValueError(_ERR_SIZE%('world.npy',W3D.shape,(WX,WY,WZ)))
-        return W3D
+        ws=_check_ws(W3D.shape)
+        if req is not None and ws!=req:raise ValueError('world.npy 的形状 %r 跟 world.size %r 对不上'%(ws,req))
+        return np.ascontiguousarray(W3D)
     if src and str(src).lower().endswith(('.png','.jpg','.bmp')):
+        WX,WY,WZ=req if req is not None else _DEFAULT_WS
         a=_png(os.path.join(base,src),size=None)[:,:,:3].astype(np.float32)
         if a.shape[:2]!=(WZ,WX):raise ValueError(_ERR_SIZE%('高度图（宽,高）',a.shape[:2][::-1],(WX,WZ)))
         H=(a.mean(2)/255.0).T*float(spec.get('maxh',WY-1))      # 图片行是 z、列是 x，转成 [x,z]
-        return _fill(H,int(spec.get('solid',1)),spec.get('surface'))
+        return _fill(H,int(spec.get('solid',1)),spec.get('surface'),(WX,WY,WZ))
     if src:raise ValueError('不认识的世界文件：%s（只支持 .npy / 图片高度图）'%src)
-    return _gen_world(spec)
+    WX,WY,WZ=req if req is not None else _DEFAULT_WS
+    return _gen_world(spec,(WX,WY,WZ))
 
 def _assemble(base,cfg,blocks=None,rw=None):
     TEXS,TEXA,S_FACE,emis,names=load_atlas(base,blocks if blocks is not None else cfg.get('blocks'))
-    W3D=load_world(cfg.get('world') or {},base)
+    W3D=load_world(cfg.get('world') or {},base);ws=W3D.shape
     BID,BTAB=build_blocks(W3D,load_sizes(base,blocks if blocks is not None else cfg.get('blocks')))
     apack,bpack=_find_packs(base,cfg.get('packs') or {})
     looks=load_appearance(apack) if apack else []
@@ -1689,17 +1762,18 @@ def _assemble(base,cfg,blocks=None,rw=None):
     lt=cfg.get('light') or {}
     if lt.get('source'):
         a=np.load(os.path.join(base,lt['source']))
+        if a.shape[:3]!=ws:raise ValueError('light.source 的形状 %r 跟世界尺寸 %r 对不上'%(a.shape[:3],ws))
         LIGHT=np.ascontiguousarray(a[...,0]).astype(np.uint8);BLIGHT=np.ascontiguousarray(a[...,1]).astype(np.uint8)
     else:
         for k,v in (lt.get('emissive') or {}).items():emis[int(k)]=int(v)
         LIGHT,BLIGHT=build_light(W3D,emis,ins if ins.any() else None)
     cam=cfg.get('camera') or {};r=dict(cfg.get('render') or {})
-    for k,v in (('ao',True),('skip16',True),('sdf',True),('pyr',False),('mip',True),('fov',72.0)):r.setdefault(k,v)
+    for k,v in (('ao',True),('skip16',True),('sdf',True),('pyr',False),('mip',True),('fov',72.0),('view_dist',FARFOG)):r.setdefault(k,v)
     r['fl']=float(r.get('fl') or ((int(rw)/2 if rw else RW/2))/math.tan(math.radians(float(r['fov']))/2))   # 没给 fl 就按水平 fov 和实际渲染宽度推
     return {'W3D':W3D,'BID':BID,'BTAB':BTAB,'IID':IID,'MINS':MINS,'MODELS':MODELS,'PAL':PAL,'DYNV':DYNV,'ENT':ents,
             'LIGHT':LIGHT,'BLIGHT':BLIGHT,'MACRO':build_macro(W3D,ins if ins.any() else None),
             'TEXS':TEXS,'TEXA':TEXA,'S_FACE':S_FACE,'blocks':names,
-            'camera':{'pos':tuple(cam.get('pos',(WX/2.0,WY-6.0,WZ/2.0))),'yaw':float(cam.get('yaw',0.0)),'pitch':float(cam.get('pitch',1.2))},
+            'camera':{'pos':tuple(cam.get('pos',(W3D.shape[0]/2.0,max(1.0,W3D.shape[1]-6.0),W3D.shape[2]/2.0))),'yaw':float(cam.get('yaw',0.0)),'pitch':float(cam.get('pitch',1.2))},
             'sun':tuple((cfg.get('sun') or {}).get('dir',(0.4,-0.8,0.3))),'render':r}
 
 def load_scene(path,rw=None):
@@ -1719,7 +1793,7 @@ def make_engine(ctx,b,stat=False,rw=None,rh=None,wg=None):
     return BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,b['TEXS'],b['TEXA'],b['S_FACE'],
         sdf=bool(r.get('sdf',True)),pyr=bool(r.get('pyr',False)),skip16=bool(r.get('skip16',True)),stat=stat,
         BID=b.get('BID'),BTAB=b.get('BTAB'),IID=b.get('IID'),MINS=b.get('MINS'),MODELS=b.get('MODELS'),PAL=b.get('PAL'),
-        DYNV=b.get('DYNV'),ENT=b.get('ENT'),rw=rw,rh=rh,wg=wg,mip=bool(r.get('mip',True)))
+        DYNV=b.get('DYNV'),ENT=b.get('ENT'),rw=rw,rh=rh,wg=wg,mip=bool(r.get('mip',True)),view_dist=float(r.get('view_dist',FARFOG)))
 
 def demo_scene():
     """一份不用任何素材的内置场景：起伏地形 + 草皮 + 一个发光方块。拿来验管路用。"""
@@ -1759,23 +1833,29 @@ void main(){o=vec4(texture(src,uv).rgb,1.0);}"""
 
 
 def main(argv=None):
-    """python 你下载的那个文件名.py [场景目录] [宽 高] [--res RW RH] [--frames N]
+    """python 你下载的那个文件名.py [场景目录] [宽 高] [--res RW RH] [--view-dist N] [--frames N]
 
     WASD 平移、空格/Shift 升降、移动鼠标转头、Esc 退出，标题栏实时显示帧率。
     不给场景就是 scenes/demo；不给宽高就是 960x600（窗口只做放大，画面从显卡直接贴屏）。
     不给 --res 时引擎按 480x300 渲染；--res RW RH 直接在命令行改渲染分辨率（宽整除 8、高整除 4），
-    例如 python 文件名.py scenes/demo 1280 800 --res 960 600。
+    --view-dist N 覆盖 scene.json 的视距（1..1024，默认 80）；
+    例如 python 文件名.py scenes/demo 1280 800 --res 960 600 --view-dist 256。
     --frames N 是自动化验证用的：跑 N 帧就退出。"""
     import sys
     a=list(sys.argv[1:] if argv is None else argv)
-    frames=None;res=None;rest=[];i=0
+    frames=None;res=None;view=None;rest=[];i=0
     while i<len(a):
         if a[i]=='--frames':frames=int(a[i+1]);i+=2
         elif a[i]=='--res':
             try:res=(int(a[i+1]),int(a[i+2]))
             except (IndexError,ValueError):raise SystemExit('--res 后面要跟两个整数：--res 宽 高，例如 --res 640 400')
             i+=3
+        elif a[i]=='--view-dist':
+            try:view=float(a[i+1])
+            except (IndexError,ValueError):raise SystemExit('--view-dist 后面要跟一个 1..1024 的数')
+            i+=2
         else:rest.append(a[i]);i+=1
+    if view is not None and not (1.0<=view<=_WORLD_MAX):raise SystemExit('视距 %r 不合法：要在 1..%d 之间'%(view,_WORLD_MAX))
     path=rest[0] if rest else os.path.join('scenes','demo')
     W=int(rest[1]) if len(rest)>1 else 960
     H=int(rest[2]) if len(rest)>2 else 600
@@ -1794,7 +1874,9 @@ def main(argv=None):
         except Exception:pass
         sur=pygame.display.set_mode((W,H),pygame.OPENGL|pygame.DOUBLEBUF)
         ctx=moderngl.create_context()
-        b=load_scene(path,rw);eng=make_engine(ctx,b,rw=rw,rh=rh)
+        b=load_scene(path,rw)
+        if view is not None:b['render']['view_dist']=view
+        eng=make_engine(ctx,b,rw=rw,rh=rh)
         blit,vao=_gl_blit(ctx)
     except Exception as e:                 # 没有 4.3 core（老显卡/老驱动）就退回原来那套：回读 + pygame 放大
         print('GL 窗口开不了（%s），退回软件显示：帧率会低不少'%e)
@@ -1805,7 +1887,9 @@ def main(argv=None):
         pygame.display.quit();pygame.display.init()
         sur=pygame.display.set_mode((W,H))
         ctx=moderngl.create_standalone_context(require=430)
-        b=load_scene(path,rw);eng=make_engine(ctx,b,rw=rw,rh=rh)
+        b=load_scene(path,rw)
+        if view is not None:b['render']['view_dist']=view
+        eng=make_engine(ctx,b,rw=rw,rh=rh)
     for e in (b.get('ENT') or ()):eng.spawn(e['name'])    # 行为包里定义的活体，进场景就先造出来
     c,r=b['camera'],b['render']
     cam=[float(v) for v in c['pos']];yaw=float(c['yaw']);pitch=float(c['pitch'])
@@ -1829,7 +1913,7 @@ def main(argv=None):
         if k[pygame.K_SPACE]:cam[1]+=sp
         if k[pygame.K_LSHIFT] or k[pygame.K_RSHIFT]:cam[1]-=sp
         if cam[1]<1.0:cam[1]=1.0
-        elif cam[1]>WY-1.0:cam[1]=WY-1.0
+        elif cam[1]>b['W3D'].shape[1]-1.0:cam[1]=b['W3D'].shape[1]-1.0
         mx,my=pygame.mouse.get_rel()               # 鼠标位移就是转头量，跟帧率无关，不会快慢不一
         if mx or my:
             yaw+=mx*sens

@@ -16,7 +16,7 @@ BoundLopeGL
 - 逐像素：面法线光照 + 天光/方块光双通道（各 0..15）+ 角点插值 AO + 贴图集采样
 - 方块六面独立贴图：+X/-X/+Y/-Y/+Z/-Z 各自一张图；旧的 top/side/bottom/tex 自动兜底，旧场景不用改
 - 透明面按距离累加 alpha，累积不透明度到 0.95 提前收束
-- 输出一张 RGBA8 纹理：RGB 是颜色，A 是命中距离 / FARFOG，雾深白送
+- 输出一张 RGBA8 纹理：RGB 是颜色，A 是命中距离 / 视距，雾深白送
 - 最多 32 个带朝向、带面部贴图的可动 SDF 盒，走同一条射线求交
 - 场景是数据不是代码：一个场景目录（json + PNG）就够，不用改 Python
 - 自定义方块大小：一格可以属于一个更大的方块（整数倍、按倍数对齐），贴图铺满整个块面而不是
@@ -27,6 +27,9 @@ BoundLopeGL
 - 动态体素：模型可以每帧动。长相放资源包（resource_pack/appearance.json），动作放行为包
   （behavior_pack/behavior.json），位置是浮点数。它不占世界格子、不进距离场，所以动起来不用
   重建任何表，每帧只重写 1.5 KB 的实例表
+- 自定义世界大小与视距：世界三轴各自 1..1024（`.npy` 按数组形状，生成器/高度图按 `world.size`），
+  视距 1..1024、默认 80（`scene.json` 的 `render.view_dist` 或命令行 `--view-dist`）；默认 128×96×128、
+  视距 80 的旧场景输出和性能不变
 
 
 目录结构
@@ -112,13 +115,13 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-release-v1.4.0.py scenes/demo    # 发行版就叫这个
+    python BoundLopeGL-release-v1.5.0.py scenes/demo    # 发行版就叫这个
     python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-release-v1.4.0.py
+    BoundLopeGL-release-v1.5.0.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -135,14 +138,16 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-release-v1.4.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.4.0.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.4.0.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
+    python BoundLopeGL-release-v1.5.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
+    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800 --view-dist 160 # 视距改成 160 格（1..1024）
 
 引擎默认按 480×300 渲染，窗口只是把它放大；想改渲染分辨率就加 `--res 宽 高`（宽要能被 8 整除、
 高要能被 4 整除，比如 `--res 960 600`），FOV 会按新宽度自动重算焦距，画面比例不变。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的
 那张纹理直接被一个铺满屏的三角形贴上去（最近邻采样），CPU 一个像素都不碰。所以窗口开大几乎不花钱，
-标题栏那个帧率就是真实出帧速度，不是 CPU 循环计数。
+标题栏那个帧率就是真实出帧速度，不是 CPU 循环计数。视距默认 80 格，也可以加 `--view-dist N`（1..1024）
+或在场景 `render.view_dist` 里改；它只影响雾、截断和空走射线的步数，不影响默认 80 的旧场景。
 
 
 改着色器
@@ -153,12 +158,12 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 所以改渲染的流程是三行：
 
     # 1. 编辑 shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.4.0.py     # 2. 同步进引擎文件
-    python BoundLopeGL-release-v1.4.0.py scenes/demo               # 3. 跑
+    python tools/embed_shader.py BoundLopeGL-release-v1.5.0.py     # 2. 同步进引擎文件
+    python BoundLopeGL-release-v1.5.0.py scenes/demo               # 3. 跑
 
 改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.4.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.5.0.py --check
 
 它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
 
@@ -175,7 +180,7 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.4.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.5.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -198,16 +203,16 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
             sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
             IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None,
-            rw=None, rh=None, wg=None, mip=True)
+            rw=None, rh=None, wg=None, mip=True, view_dist=FARFOG)
 
     ctx      已建好的 moderngl 上下文，要 require=430
     sdf      C 分支：距离场跳跃，默认开
     pyr      D 分支：金字塔跳跃，默认关（依赖 sdf）
     skip16   A 分支：16³ 粗盒跳跃，默认开
     stat     统计计数器（每像素一次原子加，很慢，只用来量数据）
-    BID      uint16 (128,96,128)，每格归哪个自定义方块，0 就是普通格，由 build_blocks 生成
+    BID      uint16 (X, Y, Z)，每格归哪个自定义方块，0 就是普通格，由 build_blocks 生成
     BTAB     float32 方块表，每块两个纹素（原点、三轴边长），同样由 build_blocks 生成
-    IID      uint16 (128,96,128)，每格归第几个模型实例，0 就是没有实例，由 build_instances 生成
+    IID      uint16 (X, Y, Z)，每格归第几个模型实例，0 就是没有实例，由 build_instances 生成
     MINS     float32 实例表，每实例 4 个纹素（包围盒原点、占几格、z 偏移/调色板行/每格体素数）
     MODELS   uint8 (D,H,W)，所有模型的体素沿 z 堆在一张 3D 纹理里，值是调色板索引，0 是空
     PAL      uint8 (行,256,4)，一个模型一行调色板
@@ -217,6 +222,8 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     rw, rh   内部分辨率，默认 480×300（宽须整除 8、高须整除 4，见「关键约定」第 6 条）
     wg       持久工作组数，默认 256；每帧固定发射这么多组循环抢 8×4 tile（性能调优用）
     mip      贴图 MIP 金字塔开关，默认 True；运行时改 eng.mip = 0/1 可随时切换，0 关闭 MIP（贴图采样回到旧做法）
+    view_dist 视距（格），1..1024，默认 80；雾的起点/斜率、步数上限、深度解码都跟着它走。也读场景
+             render.view_dist；默认 80 时保留旧版精确常数，输出和性能不变
 
     传了 IID 才会把实例那段分支编进着色器；一个实例都不传时编译的是没有实例的版本，
     跑起来跟没有这个功能时一模一样（实测 ±0%）。反过来，建引擎时没实例、后面 sync 再塞
@@ -261,7 +268,7 @@ render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl, dyn=None)
 
 read()
     读回一帧，返回 (480, 300, 3) uint8。注意 GL 原点在左下，行 0 是画面底部，要翻自己翻。
-    距离靠 alpha 解码：dep = alpha × 80 / 255。
+    距离靠 alpha 解码：dep = alpha × view_dist / 255（默认视距 80 时仍是旧版常数 80/255）。
 
 release()
     释放引擎持有的全部 GL 对象。上下文归调用方管。
@@ -271,16 +278,17 @@ release()
 --------
 体素数组都是 [x, y, z] 顺序的 numpy 数组（上传成 texture3d 后内部按 (z, y, x) 采样）。
 
-    W3D      uint8  (128, 96, 128)   方块 id，0 = 空气
-    LIGHT    uint8  (128, 96, 128)   天光 0..15
-    BLIGHT   uint8  (128, 96, 128)   方块光 0..15
-    MACRO    int32  (8, 6, 8)        16³ 粗盒占用，0 = 空，非 0 = 盒里有东西
+    W3D      uint8  (X, Y, Z)        方块 id，0 = 空气；X/Y/Z 各 1..1024，默认 (128, 96, 128)
+    LIGHT    uint8  (X, Y, Z)        天光 0..15
+    BLIGHT   uint8  (X, Y, Z)        方块光 0..15
+    MACRO    int32  (GX, GY, GZ)     16³ 粗盒占用，0 = 空，非 0 = 盒里有东西；
+                                     每维 = ceil(X/16)、ceil(Y/16)、ceil(Z/16)，由 build_macro 生成
     TEXS     uint8  (N, 16, 16, 3)   贴图集（每块 6 层），一格 16×16
     TEXA     uint8  (N, 16, 16)      对应 alpha
     S_FACE   uint8  (16, 16, 3)      单张面部贴图，取中心像素给可动盒的头上色
-    BID      uint16 (128, 96, 128)   这一格归哪个自定义方块，0 = 普通格
+    BID      uint16 (X, Y, Z)        这一格归哪个自定义方块，0 = 普通格
     BTAB     float32 (H, W, 4)       方块表：每块两个纹素，先原点再三轴边长
-    IID      uint16 (128, 96, 128)   这一格归第几个模型实例，0 = 没有实例
+    IID      uint16 (X, Y, Z)        这一格归第几个模型实例，0 = 没有实例
     MINS     float32 (H, W, 4)       实例表：每实例 4 个纹素——包围盒原点、(占几格)、
                                      (模型在 MODELS 里的 z 偏移、调色板行、每格切几刀)
     MODELS   uint8  (D, H, W)        所有模型的体素沿 z 堆起来，值 = 调色板索引，0 = 空
@@ -490,14 +498,16 @@ scene.json：
     {"world":  {"gen": "hills", "base": 10, "amp": 5, "solid": 2, "surface": 3, "seed": 7},
      "camera": {"pos": [64, 26, 14], "yaw": 0.0, "pitch": 0.42},
      "sun":    {"dir": [0.4, -0.8, 0.3]},
-     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false, "mip": true},
+     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false, "mip": true, "view_dist": 80},
      "models": {"球": "models/ball.vox"},
      "instances": [{"model": "球", "pos": [64, 13, 64], "k": 16, "rot": 0}],
      "packs": {"appearance": "resource_pack/appearance.json",
                "behavior":   "behavior_pack/behavior.json"}}
 
 render 里的开关：fov 视场角；ao 环境光遮蔽；skip16 / sdf / pyr 三个跳跃优化；mip 贴图 MIP 映射
-（默认 true，写成 false 关闭 MIP，见「贴图 MIP 映射」）。
+（默认 true，写成 false 关闭 MIP，见「贴图 MIP 映射」）；view_dist 视距（1..1024，默认 80），
+也可以不写字面量、用命令行 `--view-dist N` 覆盖。构造引擎时传 `view_dist=` 也可以；它不是每帧可改项，
+要改重新建引擎。
 
 models 和 instances 可以不写——不写就是纯方块世界，着色器里连实例分支都不编（见「模型实例」）。
 
@@ -505,14 +515,20 @@ packs 也可以不写：不写就按约定路径去找 resource_pack/appearance.
 behavior_pack/behavior.json，找不到当没有（见「动态体素」）。只有行为包没有资源包直接报错——
 动作知道要动，但不知道长什么样。
 
-world 有三种写法：
+world 有三种写法（尺寸由 `.npy` 数组形状或 `world.size` 指定，三轴各自 1..1024）：
 
-    {"source": "world.npy"}                            uint8 (128, 96, 128)，[x, y, z] 索引
-    {"source": "height.png", "maxh": 20, "surface": 3} 灰度高度图；图片行是 z、列是 x；
-                                                       灰度 0..255 映射到高度 0..maxh，
-                                                       每列最上面那一格换成 surface
-    {"gen": "flat" | "hills" | "caves", ...}           flat：top；hills：base、amp、seed；
+    {"source": "world.npy"}                            uint8 (X, Y, Z)，[x, y, z] 索引；尺寸直接取数组形状
+    {"source": "height.png", "size": [X, Y, Z], ...}   灰度高度图；图片行是 z、列是 x；
+                                                       "maxh": 20 映射灰度 0..255 到高度 0..maxh，
+                                                       每列最上面那一格换成 "surface"（可选）
+    {"gen": "flat" | "hills" | "caves", "size": [X, Y, Z], ...}
+                                                       flat：top；hills：base、amp、seed；
                                                        caves：在 hills 上挖隧道（threshold）
+
+世界三轴各自 1..1024，任意正整数都行，不要求是 16 的倍数。引擎内部把每轴向上补齐到 16 的倍数（补出来
+的区域全是空气），逻辑边界按真实尺寸判断，所以补齐区域永远不会被画出来；旧场景不写尺寸就是
+128×96×128。`.npy` 的数组形状决定尺寸，若再写一个对不上的 `world.size` 会直接报错；生成器和图片
+在 `world.size` 省略时沿用旧的 128×96×128。超过 1024 的尺寸或视距在加载/构造时直接报错。
 
 light 要么给 {"source": "light.npy"}（一个 (X, Y, Z, 2) 的天光/方块光数组），要么不写——
 不写就自动算：头顶没有遮挡的格子天光是 15，再往侧面衰减；方块光从每个写了 "light" 的方块往外扩。
@@ -536,8 +552,9 @@ blocks.json：
 
 缺文件不致命：没贴图就用调色板颜色，场景照样能出图。
 
-尺寸必须和着色器的 const 对上。对不上时 load_world 直接报错，给出实际形状和要改的两处
-（本文件的 WX/WY/WZ，着色器里那行 const int RW,RH,WX,WY,WZ）。不做静默裁剪或补边。
+大世界要留意资源代价：1024×1024×1024 的稠密世界，光 GPU 上的体素、方块归属、实例归属、天光、方块光
+和距离场几张三维纹理就约 8.6 GB，另外还有 CPU 数组和构建时间，16 GB 显存/内存的机器可能分配失败。
+按实际需要选尺寸，不要一上来就拉满。上限 1024 是 3D 纹理尺寸和实现的取舍，不是 int32 的极限。
 
 
 贴图 MIP 映射
@@ -584,9 +601,11 @@ blocks.json：
 4. SDF 跳跃余量取 sd − 1.5：sd 是格心到最近实体格心的距离，射线可能在格内任意位置，要留出
    格子半径、半对角和 chamfer 误差。
 5. 金字塔粗层存的是下界，还得减掉“当前点到格心”的距离才敢用。
-6. 世界尺寸（128×96×128）是着色器里的 const，写死的，构造时会校验；渲染分辨率默认 480×300，
-   可以构造时传 `rw=`/`rh=` 或命令行 `--res 宽 高` 覆盖（着色器里那行 const int 由引擎在编译前替换），
-   宽须整除 8、高须整除 4，不合法直接报错。
+6. 世界尺寸不再写死在着色器里：引擎按场景尺寸（`.npy` 形状或 `world.size`）在编译前生成
+   `WX/WY/WZ`、粗盒/掩码维数 `GX/GY/GZ`、`MX/MY/MZ`，以及视距相关的 `FARFOG`、雾起点/斜率
+   `FOG0/FOGK`、步数上限 `MAXIT`。三轴 1..1024，内部补齐到 16 的倍数；视距 1..1024，默认 80。
+   默认 128×96×128、视距 80 生成的常量与旧版等价，输出和性能不变。渲染分辨率默认 480×300，
+   可以构造时传 `rw=`/`rh=` 或命令行 `--res 宽 高` 覆盖，宽须整除 8、高须整除 4，不合法直接报错。
 7. 贴图是整数纹理，硬件 mipmap/过滤都用不了：五级 mip 手工存在纹理数组追加层里（层号 = 原层 +
    lod × 基础层数 u_txn），采样一律 texelFetch 指定坐标，LOD 由着色器按像素张角×距离自算。
    改图集尺寸（16）时 mip 级数、`16>>l0`、`16.0/(eu*cn)` 这些常数要一起改。
@@ -627,6 +646,17 @@ SDF 这类跳跃在纯体素场景里几乎不赚，因为方块几何本身是�
 480×300 因为 per-tile 同步/原子开销反而略慢约 1~2%。探索过的逐 lane 光线压缩（持久光线槽 +
 组内队列）在 Intel Arc 的 SIMT 上因 INIT 散列化慢 25% 以上，按止损线未合入。
 
+v1.5.0 默认世界 + 默认视距 80 的回归性能（demo_big，无实例，配对交替测中位，纯 GPU 时间）：
+
+    分辨率          v1.4.0                  v1.5.0                  变化
+    480×300        0.4929 ms (2028.6 fps)  0.4908 ms (2037.4 fps)  +0.4%（噪声）
+    1920×1080      5.771 ms (173.3 fps)    5.794 ms (172.6 fps)    -0.4%（噪声）
+    2880×1800      13.088 ms (76.4 fps)    12.854 ms (77.8 fps)    +1.8%（噪声）
+
+也就是默认参数下帧率和上一版持平；世界尺寸/视距参数化没有给旧场景增加开销。自定义视距的代价只
+落在空走射线上（demo_big，480×300，同视角）：视距 80 约 2243 fps、160 约 1568 fps、320 约 1099
+fps、1024 约 414 fps；天空占比越高、视距越长，下降越明显。这是预期行为，默认 80 不受影响。
+
 模型实例的代价（配对交替测量，插了 finish 的纯 GPU 时间，同位相机）：
 
     世界里没有实例                      −0.4%，在噪声里（实例分支根本没编进着色器）
@@ -651,7 +681,7 @@ SDF 这类跳跃在纯体素场景里几乎不赚，因为方块几何本身是�
   动态实例能任意轴旋转（yaw/pitch/roll），静态实例的朝向只到 90° 的整数倍；两者都不能非均匀
   缩放、不能在模型内部做半透明混合
 - 没有 CSG：两块几何相交就是相交，不做布尔运算，实例之间连重叠都不许
-- 世界尺寸固定 128×96×128；渲染分辨率默认 480×300，可用 `--res 宽 高` 或构造参数 `rw=`/`rh=` 改（宽整除 8、高整除 4）
+- 世界三轴各自 1..1024，视距 1..1024（默认 80）；不做流式分块，1024³ 满世界很吃显存/内存；渲染分辨率默认 480×300，可用 `--res 宽 高` 或构造参数 `rw=`/`rh=` 改（宽整除 8、高整除 4）
 - 没有视锥/tile 剔除，每帧全屏像素全量重算
 - 透明面靠 alpha 累积，能叠的层数有限，累积到 0.95 就收束
 - 只有硬阴影（面朝向 × 光照值 × AO），没有软阴影

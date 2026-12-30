@@ -21,7 +21,7 @@ Features
 - Per-block six-face textures: +X/-X/+Y/-Y/+Z/-Z can each use a different tile; legacy
   top/side/bottom/tex keys fall back automatically, so old scenes keep working
 - Alpha-blended faces accumulate front to back and terminate early once opacity reaches 0.95
-- Output is one RGBA8 texture: RGB is color, A is hit distance / FARFOG, so fog depth comes free
+- Output is one RGBA8 texture: RGB is color, A is hit distance / view distance, so fog depth comes free
 - Up to 32 dynamic SDF boxes with orientation and a face texture, intersected by the same ray
 - Scenes are data, not code: a scene folder (json + PNG) is enough, no Python edits
 - Custom block sizes: any float, per axis if you want. The block's box is intersected directly,
@@ -35,6 +35,9 @@ Features
   (resource_pack/appearance.json), the action in a behavior pack
   (behavior_pack/behavior.json), and positions are floats. They occupy no cells and never enter the
   distance field, so moving rebuilds nothing -- one frame rewrites a 1.5 KB instance table
+- Custom world size and view distance: each world axis is 1..1024 (from the `.npy` shape, or `world.size`
+  for generators/height maps), and view distance is 1..1024 (default 80, set via `render.view_dist`
+  or `--view-dist` on the command line). Legacy 128x96x128, view-distance-80 scenes are unchanged
 
 
 Layout
@@ -124,13 +127,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-release-v1.4.0.py scenes/demo    # that is the release file name
+    python BoundLopeGL-release-v1.5.0.py scenes/demo    # that is the release file name
     python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-release-v1.4.0.py
+    BoundLopeGL-release-v1.5.0.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -148,9 +151,10 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-release-v1.4.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.4.0.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.4.0.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
+    python BoundLopeGL-release-v1.5.0.py scenes/demo_big
+    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
+    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800 --view-dist 160 # view distance 160 cells (1..1024)
 
 By default the engine renders at 480x300 and the window only scales that up. To change the render
 resolution pass `--res W H` (W must be divisible by 8, H by 4, e.g. `--res 960 600`); the focal
@@ -158,7 +162,9 @@ length is recomputed from the horizontal FOV for the new width, so the framing s
 GPU: the window itself is the GL context, and the finished texture is drawn by one fullscreen
 triangle with nearest-neighbour sampling, so no pixel ever goes through the CPU. A larger window
 therefore costs almost nothing, and the fps in the title bar is a real frame rate, not a CPU loop
-counter.
+counter. View distance defaults to 80 cells and can be changed with `--view-dist N` (1..1024) or with
+`render.view_dist` in the scene; it only affects fog, clipping and the number of empty-ray steps,
+never legacy scenes that keep the default 80.
 
 
 Editing the shader
@@ -170,13 +176,13 @@ never read at run time, one .py is still the whole program.
 So changing anything about rendering is three lines:
 
     # 1. edit shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.4.0.py     # 2. splice it into the engine
-    python BoundLopeGL-release-v1.4.0.py scenes/demo               # 3. run
+    python tools/embed_shader.py BoundLopeGL-release-v1.5.0.py     # 2. splice it into the engine
+    python BoundLopeGL-release-v1.5.0.py scenes/demo               # 3. run
 
 Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
 running the old copy. One command tells you where you stand:
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.4.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.5.0.py --check
 
 It compares without writing, exits with code 1 when the two disagree, and prints both line counts
 and SHA-256 hashes.
@@ -197,7 +203,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.4.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.5.0.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -221,16 +227,16 @@ API
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
             sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
             IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None,
-            rw=None, rh=None, wg=None, mip=True)
+            rw=None, rh=None, wg=None, mip=True, view_dist=FARFOG)
 
     ctx      an existing moderngl context, created with require=430
     sdf      branch C, distance-field hop, on by default
     pyr      branch D, pyramid hop, off by default (depends on sdf)
     skip16   branch A, 16^3 brick hop, on by default
     stat     enable the statistics counters (one atomic add per pixel, very slow, profiling only)
-    BID      uint16 (128, 96, 128) block index per cell, from build_blocks; None means "all plain"
+    BID      uint16 (X, Y, Z) block index per cell, from build_blocks; None means "all plain"
     BTAB     float32 block table from build_blocks, two texels per block (origin, edge lengths)
-    IID      uint16 (128, 96, 128) instance index per cell, 0 = no instance, from build_instances
+    IID      uint16 (X, Y, Z) instance index per cell, 0 = no instance, from build_instances
     MINS     float32 instance table, four texels per instance (bbox origin, cells spanned,
              model z offset / palette row / voxels per cell)
     MODELS   uint8 (D, H, W) every model's voxels stacked along z, value = palette index, 0 = empty
@@ -243,6 +249,9 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     wg       number of persistent workgroups, default 256; a fixed pool loops over 8x4 tiles
     mip      texture mip-pyramid switch, default True; toggle at run time with `eng.mip = 0/1`,
              0 disables mip-mapping (sampling falls back to the pre-mip path)
+    view_dist view distance in cells, 1..1024, default 80; fog start/slope, step cap and depth decoding
+             all follow it. `render.view_dist` in the scene is read by make_engine. At the default 80
+             the exact legacy constants are kept, so output and performance are unchanged
 
     The instance branch is only compiled when IID is passed. With no instances at all the
     shader is built without that code and runs exactly like the version that never had the
@@ -293,7 +302,8 @@ render(cam, yaw, pitch, OX, OZ, LD, sheep, ao, skip, fl, dyn=None)
 read()
     Reads one frame back and returns (480, 300, 3) uint8. Convention: the GL origin is
     bottom-left, so row 0 is the bottom row -- flip it yourself if needed.
-    Distance is recovered as dep = alpha * 80 / 255.
+    Distance is recovered as dep = alpha * view_dist / 255 (with the default 80 this is the legacy
+    constant 80/255).
 
 release()
     Releases every GL object the engine owns. The context belongs to the caller.
@@ -304,17 +314,18 @@ Data formats
 Voxel arrays are numpy arrays in [x, y, z] order (they become texture3d objects that are sampled
 as (z, y, x) internally).
 
-    W3D      uint8  (128, 96, 128)   block id, 0 = air
-    LIGHT    uint8  (128, 96, 128)   sky light, 0..15
-    BLIGHT   uint8  (128, 96, 128)   block light, 0..15
-    MACRO    int32  (8, 6, 8)        16^3 brick occupancy, 0 = empty, non-zero = something inside
+    W3D      uint8  (X, Y, Z)        block id, 0 = air; X/Y/Z are 1..1024, default (128, 96, 128)
+    LIGHT    uint8  (X, Y, Z)        sky light, 0..15
+    BLIGHT   uint8  (X, Y, Z)        block light, 0..15
+    MACRO    int32  (GX, GY, GZ)     16^3 brick occupancy, 0 = empty, non-zero = something inside;
+                                     each dimension is ceil(X/16), ceil(Y/16), ceil(Z/16), built by build_macro
     TEXS     uint8  (N, 16, 16, 3)   texture atlas (6 layers per block), 16x16 pixels per tile
     TEXA     uint8  (N, 16, 16)      matching alpha
     S_FACE   uint8  (16, 16, 3)      one face texture; its center pixel colors the head of a
                                      dynamic box
-    BID      uint16 (128, 96, 128)   which custom block owns that cell, 0 = plain cell
+    BID      uint16 (X, Y, Z)        which custom block owns that cell, 0 = plain cell
     BTAB     float32 (H, W, 4)       block table: two texels per block, origin then edge lengths
-    IID      uint16 (128, 96, 128)   which model instance owns that cell, 0 = none
+    IID      uint16 (X, Y, Z)        which model instance owns that cell, 0 = none
     MINS     float32 (H, W, 4)       instance table: four texels per instance -- bbox origin,
                                      (cells spanned), (z offset in MODELS, palette row, k)
     MODELS   uint8  (D, H, W)        every model's voxels stacked along z, value = palette index
@@ -568,7 +579,7 @@ scene.json:
     {"world":  {"gen": "hills", "base": 10, "amp": 5, "solid": 2, "surface": 3, "seed": 7},
      "camera": {"pos": [64, 26, 14], "yaw": 0.0, "pitch": 0.42},
      "sun":    {"dir": [0.4, -0.8, 0.3]},
-     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false, "mip": true},
+     "render": {"fov": 72, "ao": true, "skip16": true, "sdf": true, "pyr": false, "mip": true, "view_dist": 80},
      "models": {"ball": "models/ball.vox"},
      "instances": [{"model": "ball", "pos": [64, 13, 64], "k": 16, "rot": 0}],
      "packs": {"appearance": "resource_pack/appearance.json",
@@ -576,7 +587,9 @@ scene.json:
 
 Render flags: fov is the field of view; ao toggles ambient occlusion; skip16 / sdf / pyr are the
 three hop optimizations; mip toggles the texture mip pyramid (default true; false disables
-mip-mapping -- see Texture mip-mapping).
+mip-mapping -- see Texture mip-mapping); view_dist is the view distance (1..1024, default 80) and
+can also be overridden with `--view-dist N` on the command line or the `view_dist=` constructor
+argument. It is not a per-frame setting: rebuild the engine to change it.
 
 models and instances are optional: leave them out and you get a plain block world, with the
 instance branch not even compiled into the shader (see Voxel models).
@@ -586,14 +599,24 @@ behavior_pack/behavior.json and treats a missing file as "no dynamic voxels" (se
 A behavior pack without a resource pack raises -- the action knows how to move but not what it
 looks like.
 
-world takes one of three forms:
+world takes one of three forms (size comes from the `.npy` shape or `world.size`, each axis 1..1024):
 
-    {"source": "world.npy"}                            uint8 (128, 96, 128), indexed [x, y, z]
-    {"source": "height.png", "maxh": 20, "surface": 3} greyscale height; row is z, column is x;
-                                                       grey 0..255 maps to height 0..maxh, and the
-                                                       topmost cell of each column becomes surface
-    {"gen": "flat" | "hills" | "caves", ...}           flat: top; hills: base, amp, seed;
+    {"source": "world.npy"}                            uint8 (X, Y, Z), indexed [x, y, z]; the size is
+                                                       taken directly from the array shape
+    {"source": "height.png", "size": [X, Y, Z], ...}   greyscale height; row is z, column is x;
+                                                       "maxh": 20 maps grey 0..255 to height 0..maxh,
+                                                       and the topmost cell of each column becomes
+                                                       "surface" (optional)
+    {"gen": "flat" | "hills" | "caves", "size": [X, Y, Z], ...}
+                                                       flat: top; hills: base, amp, seed;
                                                        caves: hills with carved tunnels (threshold)
+
+Each axis is 1..1024 and any positive integer is accepted, not only multiples of 16. Internally the
+engine pads every axis up to a multiple of 16 (padded cells are air) while the logical boundary keeps
+the real size, so padded cells are never rendered; scenes that omit a size keep the legacy
+128x96x128. For `.npy` the array shape decides the size and a conflicting `world.size` raises; for
+generators and height maps, omitting `world.size` also keeps the legacy 128x96x128. Sizes or view
+distances above 1024 raise at load/construction time.
 
 light is either {"source": "light.npy"} -- an (X, Y, Z, 2) array of sky and block light -- or
 absent, in which case it is built for you: sky light 15 down any unobstructed column, then
@@ -619,9 +642,11 @@ blocks.json:
 
 Missing files are not fatal: no texture means a palette colour, so the scene still renders.
 
-Size has to match the shader consts. When it doesn't, load_world raises with the shape it got and
-the exact two places to change (WX/WY/WZ here, const int RW,RH,WX,WY,WZ in the shader). There is
-no silent cropping or padding.
+Big worlds have a real resource cost: a fully dense 1024x1024x1024 world needs about 8.6 GB of GPU
+3D textures just for voxels, block/instance ownership, sky/block light and the distance field, plus
+CPU arrays and build time; a 16 GB GPU/RAM machine may fail to allocate it. Pick the size you
+actually need instead of maxing it out. The 1024 cap is a 3D-texture/implementation compromise, not
+an int32 limit.
 
 
 Texture mip-mapping
@@ -677,10 +702,14 @@ Invariants (read this before touching the shader)
    and the chamfer error.
 5. Coarse pyramid levels store a lower bound; subtract the distance from the current point to the
    cell center before using them.
-6. World size (128x96x128) is a hard-coded shader const and is validated by the constructor.
-   Render resolution defaults to 480x300 and can be overridden per engine via `rw=`/`rh=` or
-   from the command line with `--res W H` (the engine substitutes the `const int` line before
-   compiling; W must be divisible by 8 and H by 4, otherwise it fails loudly).
+6. World size is no longer hard-coded in the shader: before compiling, the engine injects
+   `WX/WY/WZ`, the brick/mask dimensions `GX/GY/GZ` and `MX/MY/MZ`, and the view-distance
+   constants `FARFOG`, fog start/slope `FOG0/FOGK` and step cap `MAXIT` from the scene size
+   (`.npy` shape or `world.size`). Each axis is 1..1024 and padded to a multiple of 16 internally;
+   view distance is 1..1024 with default 80. Default 128x96x128 / view-distance-80 constants are
+   equivalent to the previous release, so output and performance are unchanged. Render resolution
+   defaults to 480x300 and can be overridden per engine via `rw=`/`rh=` or from the command line
+   with `--res W H` (W must be divisible by 8 and H by 4, otherwise it fails loudly).
 7. The atlas is an integer texture: hardware mipmaps and filtering are unavailable. The five mip
    levels are stored by hand in extra layers of the texture array (layer = base layer + lod *
    base count u_txn), sampled with texelFetch at explicit coordinates, and LOD is computed in
@@ -733,6 +762,20 @@ per-tile sync/atomic overhead makes it ~1-2% slower. An explored per-lane ray-co
 (persistent ray slots + shared queue) was 25%+ slower on Intel Arc's SIMT due to sparse INIT
 execution, so it was left out per the stop-loss rule.
 
+v1.5.0 regression performance at the default world size and view distance 80 (demo_big, no
+instances, paired alternating median, pure GPU time):
+
+    Resolution     v1.4.0                  v1.5.0                  Change
+    480x300        0.4929 ms (2028.6 fps)  0.4908 ms (2037.4 fps)  +0.4% (noise)
+    1920x1080      5.771 ms (173.3 fps)    5.794 ms (172.6 fps)    -0.4% (noise)
+    2880x1800      13.088 ms (76.4 fps)    12.854 ms (77.8 fps)    +1.8% (noise)
+
+In other words the default frame rate is unchanged from the previous release: parameterizing world
+size and view distance adds no cost to legacy scenes. Custom view distance only costs extra empty
+ray steps (demo_big, 480x300, same view): view distance 80 is about 2243 fps, 160 about 1568 fps,
+320 about 1099 fps and 1024 about 414 fps; more sky in the view and a longer distance make the drop
+more visible. That is expected, and the default 80 is untouched.
+
 What model instances cost (paired/interleaved measurement, pure GPU time with a finish):
 
     no instances in the world                 -0.4%, i.e. noise (the branch is not compiled in)
@@ -761,7 +804,7 @@ Limitations
   non-uniform scaling or translucency inside a model
 - No CSG: two pieces of geometry just intersect, there is no boolean operator, and instances are
   not even allowed to overlap each other
-- World size is fixed at 128x96x128; render resolution defaults to 480x300 and can be changed with `--res W H` or constructor args `rw=`/`rh=` (W divisible by 8, H by 4)
+- World axes are 1..1024 each and view distance is 1..1024 (default 80); there is no streaming/chunking, and a full 1024^3 world is heavy on VRAM/RAM; render resolution defaults to 480x300 and can be changed with `--res W H` or constructor args `rw=`/`rh=` (W divisible by 8, H by 4)
 - No frustum or tile culling; every pixel is recomputed every frame
 - Blended faces rely on alpha accumulation, so only a limited number of layers stack up before
   the ray terminates at 0.95
