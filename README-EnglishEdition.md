@@ -9,6 +9,11 @@ buffers, no triangles, no rasterizer.
 "Bound" is the bounding box, and also the bounce: a ray doesn't crawl cell by cell, it hops.
 
 
+![BoundLopeGL v1.5.2 performance poster: 51 FPS at 4K, 191 FPS at 1080p, pure-Python voxel ray tracing on an integrated GPU](docs/assets/performance-poster.png)
+
+> The 3-second version: **2,168 FPS** at 480×300 · **191 FPS** at 1080p · **82.6 FPS** at 2880×1800 · **51.3 FPS** at 4K (Intel Arc 140T integrated GPU, fixed-camera measurement). The 20-second measured FPS GIF and reproduction command are in [Performance](#performance).
+
+
 Features
 --------
 - Three-level hopping: 16^3 macro brick -> 4^3 block bitmask -> exact 1^3 cell stepping
@@ -741,7 +746,33 @@ it into the .py.
 
 Performance
 -----------
-Development machine: Intel Arc 140T, 480x300 (115200 pixels, 3600 tiles of 8x4, claimed by a pool
+
+![Four measured resolutions — static preview of the 20-second FPS GIF](docs/assets/fps-demo-preview.png)
+
+**20-second measured FPS demo:** [watch the GIF (~6 MB)](docs/assets/fps-demo.gif). Four 5-second segments — 480×300 → 1920×1080 → 2880×1800 → 3840×2160. The bottom-left badge is the live GPU frame rate measured with `GL_TIME_ELAPSED` during capture (it drifts with view and GPU clock state); the table below is the fixed-camera steady state. The only video release is the Bilibili video by 编程王国: [“什么?!纯Python代码的体素渲染引擎，核显，竟跑出2000多帧!”](https://www.bilibili.com/video/BV1y3C2zYEmi/).
+
+Reproducible benchmark (shipped in the repo, engine untouched):
+
+    python tools/bench.py
+
+Development machine Intel Arc 140T integrated GPU, `scenes/demo_big`, fixed camera `[64, 42, 8]` / yaw 0 / pitch 0.36, default world, view distance 80, AO + skip16 + SDF + MIP on. Each resolution gets its own standalone GL context; after a 3-second sustained warmup, one `GL_TIME_ELAPSED` query wraps 30 `render()` calls, 5 batches, median reported (pure GPU frame time):
+
+| Resolution | Pixels | Median frame | FPS |
+|---|---:|---:|---:|
+| 480×300 | 144,000 | 0.461 ms | 2168.2 |
+| 640×400 | 256,000 | 0.765 ms | 1307.0 |
+| 1920×1080 | 2,073,600 | 5.238 ms | 190.9 |
+| 2880×1800 | 5,184,000 | 12.110 ms | 82.6 |
+| 3840×2160 | 8,294,400 | 19.478 ms | 51.3 |
+
+Why the sweep goes **4K → 2.8K → 1080p → 640×400 → 480×300**: a 480×300 frame is so short that an integrated GPU may finish the test before its clocks ramp. Running the heavy resolutions first keeps it at boost clocks, which puts 480×300 in the 2000+ FPS class. Sweeping low-to-high on a cold GPU can report ~700 FPS instead — that is a power-state difference, not a slower shader (the GIF badge behaves the same way during capture). On your machine, trust your own `tools/bench.py` run.
+
+Frame rate swings with the view because average ray length changes: nearby ground is hit after a few cells, while upward rays travel all the way to the 80-cell fog limit before giving up. Empty rays are what this engine actually costs.
+
+<details>
+<summary>View dependence, historical comparisons, instance and dynamic-instance costs (expand)</summary>
+
+Development machine: Intel Arc 140T, 480x300 (144000 pixels, 4500 tiles of 8x4, claimed by a pool
 of 256 persistent workgroups).
 
     view                     frame rate
@@ -837,6 +868,8 @@ They take a different route from static instances: a static instance lives in th
 its cost shows up where the ray crosses its cells; a dynamic instance scans the instance table once
 per pixel, so its cost shows up with how many instances stand in front of you. 32 is the cap and
 the worst case.
+
+</details>
 
 
 Limitations

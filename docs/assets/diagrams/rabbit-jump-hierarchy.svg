@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0ea5e9"/>
+    </marker>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="540" fill="#f5f8fc"/>
+  <text x="44" y="48" font-size="29" font-weight="700" fill="#0f172a">三级兔跳：16³ 粗盒 → 4³ 位掩码 → 1³ 精确格</text>
+  <text x="44" y="76" font-size="16" fill="#64748b">BoundLopeGL 的体素加速结构。每一级只在上一级说“这里可能有东西”时才展开。</text>
+
+  <!-- panel 1 -->
+  <g filter="url(#sh)">
+    <rect x="44" y="106" width="336" height="300" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+    <rect x="44" y="106" width="336" height="46" rx="16" fill="#e0f2fe"/>
+    <text x="66" y="137" font-size="20" font-weight="700" fill="#0369a1">① 16³ 粗盒 · macro brick</text>
+  </g>
+  <!-- 4x4 block face with iso offset -->
+  <g transform="translate(92,178)">
+    <g transform="skewY(-18)">
+      <rect x="0" y="0" width="200" height="132" fill="#bae6fd" stroke="#0284c7" stroke-width="2"/>
+      <g stroke="#0284c7" stroke-width="1.5" opacity="0.7">
+        <line x1="50" y1="0" x2="50" y2="132"/><line x1="100" y1="0" x2="100" y2="132"/><line x1="150" y1="0" x2="150" y2="132"/>
+        <line x1="0" y1="33" x2="200" y2="33"/><line x1="0" y1="66" x2="200" y2="66"/><line x1="0" y1="99" x2="200" y2="99"/>
+      </g>
+      <rect x="0" y="0" width="50" height="33" fill="#0ea5e9"/>
+      <rect x="100" y="66" width="50" height="33" fill="#38bdf8"/>
+      <rect x="50" y="99" width="50" height="33" fill="#7dd3fc"/>
+    </g>
+  </g>
+  <text x="66" y="352" font-size="16" fill="#334155">默认世界：8 × 6 × 8 = 384 个粗盒</text>
+  <text x="66" y="378" font-size="15" fill="#475569">每盒 1 个 int：0 = 整盒空，可一跳而过</text>
+
+  <!-- arrow 1 -->
+  <line x1="388" y1="250" x2="438" y2="250" stroke="#0ea5e9" stroke-width="3" marker-end="url(#arw)"/>
+  <text x="412" y="236" font-size="14" font-weight="600" fill="#0369a1" text-anchor="middle">64 块</text>
+
+  <!-- panel 2 -->
+  <g filter="url(#sh)">
+    <rect x="448" y="106" width="336" height="300" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+    <rect x="448" y="106" width="336" height="46" rx="16" fill="#dcfce7"/>
+    <text x="470" y="137" font-size="20" font-weight="700" fill="#166534">② 4³ 块 · block + 位掩码</text>
+  </g>
+  <!-- 4x4x4 blocks iso grid -->
+  <g transform="translate(506,184)">
+    <g transform="skewY(-18)">
+      <rect x="0" y="0" width="196" height="126" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+      <g stroke="#16a34a" stroke-width="1.5" opacity="0.65">
+        <line x1="49" y1="0" x2="49" y2="126"/><line x1="98" y1="0" x2="98" y2="126"/><line x1="147" y1="0" x2="147" y2="126"/>
+        <line x1="0" y1="31.5" x2="196" y2="31.5"/><line x1="0" y1="63" x2="196" y2="63"/><line x1="0" y1="94.5" x2="196" y2="94.5"/>
+      </g>
+      <rect x="49" y="0" width="49" height="31.5" fill="#22c55e"/>
+      <rect x="147" y="31.5" width="49" height="31.5" fill="#4ade80"/>
+      <rect x="49" y="94.5" width="49" height="31.5" fill="#86efac"/>
+      <rect x="98" y="63" width="49" height="31.5" fill="#bbf7d0"/>
+    </g>
+  </g>
+  <text x="470" y="344" font-size="16" fill="#334155">默认世界：32 × 24 × 32 = 24,576 块</text>
+  <text x="470" y="368" font-size="15" fill="#475569">每块 1 个 <tspan font-family="Consolas,monospace" fill="#0f172a">uvec2</tspan> = 64 bit 掩码</text>
+  <text x="470" y="390" font-size="14" fill="#64748b">0 表示 64 个 1³ 格全空，整块跳过</text>
+
+  <!-- arrow 2 -->
+  <line x1="792" y1="250" x2="842" y2="250" stroke="#0ea5e9" stroke-width="3" marker-end="url(#arw)"/>
+  <text x="816" y="236" font-size="14" font-weight="600" fill="#0369a1" text-anchor="middle">64 格</text>
+
+  <!-- panel 3 -->
+  <g filter="url(#sh)">
+    <rect x="852" y="106" width="304" height="300" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+    <rect x="852" y="106" width="304" height="46" rx="16" fill="#ffedd5"/>
+    <text x="874" y="137" font-size="20" font-weight="700" fill="#9a3412">③ 1³ 精确格 · cell</text>
+  </g>
+  <!-- 4x4x4 voxel grid iso -->
+  <g transform="translate(904,184)">
+    <g transform="skewY(-18)">
+      <rect x="0" y="0" width="176" height="126" fill="#fff7ed" stroke="#ea580c" stroke-width="2"/>
+      <g stroke="#fdba74" stroke-width="1.2">
+        <line x1="44" y1="0" x2="44" y2="126"/><line x1="88" y1="0" x2="88" y2="126"/><line x1="132" y1="0" x2="132" y2="126"/>
+        <line x1="0" y1="31.5" x2="176" y2="31.5"/><line x1="0" y1="63" x2="176" y2="63"/><line x1="0" y1="94.5" x2="176" y2="94.5"/>
+      </g>
+      <rect x="44" y="31.5" width="44" height="31.5" fill="#fb923c"/>
+      <rect x="88" y="63" width="44" height="31.5" fill="#f97316"/>
+      <rect x="44" y="94.5" width="44" height="31.5" fill="#fdba74"/>
+      <rect x="132" y="31.5" width="44" height="31.5" fill="#fed7aa"/>
+    </g>
+  </g>
+  <text x="874" y="342" font-size="16" fill="#334155">bit = 1 才读 <tspan font-family="Consolas,monospace" fill="#0f172a">u_w3d</tspan>（R16UI）</text>
+  <text x="874" y="366" font-size="15" fill="#475569">读到方块 ID 才采样 / 着色</text>
+  <text x="874" y="390" font-size="14" fill="#64748b">默认世界共 2,097,152 个精确格</text>
+
+  <!-- bottom stats -->
+  <g>
+    <rect x="44" y="436" width="270" height="72" rx="12" fill="#ffffff" stroke="#dbe4f0"/>
+    <text x="62" y="462" font-size="13" fill="#64748b">宏世界（默认）</text>
+    <text x="62" y="490" font-size="20" font-weight="700" fill="#0f172a">128 × 96 × 128 格</text>
+    <rect x="330" y="436" width="270" height="72" rx="12" fill="#ffffff" stroke="#dbe4f0"/>
+    <text x="348" y="462" font-size="13" fill="#64748b">4³ 块掩码表 m4</text>
+    <text x="348" y="490" font-size="20" font-weight="700" fill="#0f172a">24,576 × 8 B = 192 KB</text>
+    <rect x="616" y="436" width="270" height="72" rx="12" fill="#ffffff" stroke="#dbe4f0"/>
+    <text x="634" y="462" font-size="13" fill="#64748b">1 个 64-bit 掩码</text>
+    <text x="634" y="490" font-size="20" font-weight="700" fill="#0f172a">uvec2 · 低 32 + 高 32</text>
+    <rect x="902" y="436" width="254" height="72" rx="12" fill="#ffffff" stroke="#dbe4f0"/>
+    <text x="920" y="462" font-size="13" fill="#64748b">位下标顺序（重要）</text>
+    <text x="920" y="490" font-size="18" font-weight="700" fill="#0f172a" font-family="Consolas,monospace">qb = lx + 4·ly + 16·lz</text>
+  </g>
+</svg>

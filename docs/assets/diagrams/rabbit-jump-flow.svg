@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arblue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0284c7"/>
+    </marker>
+    <marker id="aramber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c2410c"/>
+    </marker>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="620" fill="#f5f8fc"/>
+  <text x="44" y="48" font-size="29" font-weight="700" fill="#0f172a">一次 trace 循环：先跳粗的，再跳细的，最后才逐格</text>
+  <text x="44" y="76" font-size="16" fill="#64748b">对应 <tspan font-family="Consolas,monospace" fill="#0f172a">shader/boundlope.glsl</tspan> 约 344–563 行；每轮先处理 A/B 跳，落地后再判断命中。</text>
+
+  <!-- Start -->
+  <g filter="url(#sh)">
+    <rect x="44" y="188" width="180" height="196" rx="16" fill="#0f172a"/>
+    <text x="64" y="228" font-size="18" font-weight="700" fill="#7dd3fc">进入一格</text>
+    <text x="64" y="260" font-size="15" fill="#e2e8f0">it = 0..127</text>
+    <text x="64" y="288" font-size="15" fill="#e2e8f0">当前格：ix, iy, iz</text>
+    <text x="64" y="316" font-size="15" fill="#e2e8f0">边界时刻：</text>
+    <text x="64" y="340" font-size="14" fill="#94a3b8" font-family="Consolas,monospace">t1 / t4 / t16</text>
+    <text x="64" y="366" font-size="14" fill="#94a3b8">块掩码缓存 cg4</text>
+  </g>
+
+  <!-- A -->
+  <g filter="url(#sh)">
+    <rect x="262" y="112" width="278" height="154" rx="16" fill="#ffffff" stroke="#7dd3fc"/>
+    <rect x="262" y="112" width="278" height="42" rx="16" fill="#e0f2fe"/>
+    <text x="282" y="140" font-size="18" font-weight="700" fill="#0369a1">A · 16³ 粗盒是空的？</text>
+    <text x="282" y="178" font-size="14" fill="#334155"><tspan font-family="Consolas,monospace">t16 = min(t16x, t16y, t16z)</tspan></text>
+    <text x="282" y="202" font-size="14" fill="#334155">跳到粗盒出口；整数边界落地</text>
+    <text x="282" y="226" font-size="14" fill="#334155">省掉整盒 4×4×4 个块</text>
+    <text x="282" y="250" font-size="13" fill="#64748b">条件：u_skip != 0 且 e16 为真</text>
+  </g>
+
+  <!-- B -->
+  <g filter="url(#sh)">
+    <rect x="262" y="300" width="278" height="154" rx="16" fill="#ffffff" stroke="#86efac"/>
+    <rect x="262" y="300" width="278" height="42" rx="16" fill="#dcfce7"/>
+    <text x="282" y="328" font-size="18" font-weight="700" fill="#166534">B · 4³ 块掩码 == 0？</text>
+    <text x="282" y="366" font-size="14" fill="#334155"><tspan font-family="Consolas,monospace">t4 = min(t4x, t4y, t4z)</tspan></text>
+    <text x="282" y="390" font-size="14" fill="#334155">跳到块出口；整数边界落地</text>
+    <text x="282" y="414" font-size="14" fill="#334155">省掉 3 次 1³ 逐格步进</text>
+    <text x="282" y="438" font-size="13" fill="#64748b">条件：cm4.x | cm4.y == 0</text>
+  </g>
+
+  <!-- C -->
+  <g filter="url(#sh)">
+    <rect x="580" y="112" width="278" height="154" rx="16" fill="#ffffff" stroke="#fdba74"/>
+    <rect x="580" y="112" width="278" height="42" rx="16" fill="#ffedd5"/>
+    <text x="600" y="140" font-size="18" font-weight="700" fill="#9a3412">C · 可选：SDF / 金字塔</text>
+    <text x="600" y="178" font-size="14" fill="#334155">SDF：<tspan font-family="Consolas,monospace">jump = sd − 1.5</tspan></text>
+    <text x="600" y="202" font-size="14" fill="#334155">pyr：16³ 层不够再查 4³ 层</text>
+    <text x="600" y="226" font-size="14" fill="#334155">保守下界，只能跳到安全位置</text>
+    <text x="600" y="250" font-size="13" fill="#64748b">默认：SDF 开，pyr 关</text>
+  </g>
+
+  <!-- D -->
+  <g filter="url(#sh)">
+    <rect x="580" y="300" width="278" height="154" rx="16" fill="#ffffff" stroke="#c4b5fd"/>
+    <rect x="580" y="300" width="278" height="42" rx="16" fill="#ede9fe"/>
+    <text x="600" y="328" font-size="18" font-weight="700" fill="#5b21b6">D · 精确 1³ DDA</text>
+    <text x="600" y="366" font-size="14" fill="#334155"><tspan font-family="Consolas,monospace">取 min(t1x, t1y, t1z)</tspan></text>
+    <text x="600" y="390" font-size="14" fill="#334155">只把最小的那根轴推进一格</text>
+    <text x="600" y="414" font-size="14" fill="#334155">记录穿过的是哪个面 face</text>
+    <text x="600" y="438" font-size="13" fill="#64748b">t1 始终从相机原点公式重算</text>
+  </g>
+
+  <!-- E -->
+  <g filter="url(#sh)">
+    <rect x="898" y="150" width="258" height="282" rx="16" fill="#ffffff" stroke="#94a3b8"/>
+    <rect x="898" y="150" width="258" height="42" rx="16" fill="#e2e8f0"/>
+    <text x="918" y="178" font-size="18" font-weight="700" fill="#0f172a">落地：查这一格</text>
+    <text x="918" y="218" font-size="14" fill="#334155">1. 查 4³ 掩码对应 bit</text>
+    <text x="918" y="244" font-size="13" fill="#64748b">   bit = 0 → 空气，continue</text>
+    <text x="918" y="276" font-size="14" fill="#334155">2. bit = 1 → 读 u_w3d</text>
+    <text x="918" y="302" font-size="13" fill="#64748b">   得到方块 ID，采样着色</text>
+    <text x="918" y="336" font-size="14" fill="#334155">3. 命中 / 实例 / 雾界</text>
+    <text x="918" y="362" font-size="13" fill="#64748b">   tcell / FARFOG = 80</text>
+    <text x="918" y="396" font-size="14" fill="#334155">4. 128 步用完 → 天空</text>
+    <text x="918" y="420" font-size="13" fill="#64748b">   MAXIT = 128</text>
+  </g>
+
+  <!-- arrows -->
+  <line x1="224" y1="238" x2="258" y2="192" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arblue)"/>
+  <line x1="224" y1="330" x2="258" y2="372" stroke="#16a34a" stroke-width="2.5" marker-end="url(#ar)"/>
+  <line x1="540" y1="190" x2="576" y2="190" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arblue)" stroke-dasharray="5 4"/>
+  <line x1="540" y1="376" x2="576" y2="376" stroke="#475569" stroke-width="2.5" marker-end="url(#ar)"/>
+  <line x1="858" y1="190" x2="894" y2="250" stroke="#c2410c" stroke-width="2.5" marker-end="url(#aramber)" stroke-dasharray="5 4"/>
+  <line x1="858" y1="376" x2="894" y2="320" stroke="#475569" stroke-width="2.5" marker-end="url(#ar)"/>
+  <!-- from A/B downward when condition false: labels -->
+  <text x="552" y="136" font-size="12" fill="#64748b">非空 / 关掉跳过</text>
+  <text x="552" y="326" font-size="12" fill="#64748b">掩码非零</text>
+  <text x="866" y="142" font-size="12" fill="#64748b">跳不了</text>
+  <text x="866" y="430" font-size="12" fill="#64748b">逐格</text>
+
+  <!-- loop back -->
+  <path d="M 1027 432 L 1027 568 L 134 568 L 134 388" fill="none" stroke="#475569" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#ar)"/>
+  <text x="580" y="556" font-size="14" fill="#475569" text-anchor="middle">没命中 → 带着新的 t1 / t4 / t16 进入下一轮（it++）</text>
+  <text x="44" y="606" font-size="13" fill="#64748b">关键不变量：t1 / t4 / t16 永远是从相机原点 O 出发的“到当前格（或块/粗盒）下一根轴的边界时刻”，跳完必须三套一起重算。</text>
+</svg>

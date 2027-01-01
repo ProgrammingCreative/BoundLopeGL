@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0284c7"/>
+    </marker>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="560" fill="#f5f8fc"/>
+  <text x="44" y="48" font-size="29" font-weight="700" fill="#0f172a">掩码表、64-bit 位布局和工作组 LDS 窗口</text>
+  <text x="44" y="76" font-size="16" fill="#64748b">为什么 64 个格只需一次 64-bit 位测试，以及为什么 192 KB 能常驻 L2。</text>
+
+  <!-- left: table + bits -->
+  <g filter="url(#sh)">
+    <rect x="44" y="106" width="530" height="398" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+    <text x="68" y="144" font-size="19" font-weight="700" fill="#0f172a">A. 4³ 块掩码表 m4（SSBO，uvec2[]）</text>
+  </g>
+  <!-- table index graphic -->
+  <rect x="68" y="168" width="480" height="100" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+  <g font-family="Consolas,monospace" font-size="15" fill="#0f172a">
+    <text x="86" y="200">idx = ((qx * MY + qy) * MZ + qz)</text>
+    <text x="86" y="226" fill="#475569">    MX = 32, MY = 24, MZ = 32  (默认世界)</text>
+    <text x="86" y="252" fill="#475569">    m4[idx] : uvec2 = 8 bytes</text>
+  </g>
+  <text x="68" y="300" font-size="15" fill="#334155">24,576 项 × 8 B = <tspan font-weight="700" fill="#0f172a">196,608 B = 192 KB</tspan>，默认世界全表仅占 L2 一小块。</text>
+
+  <!-- bit layout -->
+  <text x="68" y="346" font-size="17" font-weight="700" fill="#0f172a">B. 一个 uvec2 里的 64 个 bit 怎么排</text>
+  <g transform="translate(68,362)">
+    <rect x="0" y="0" width="228" height="58" rx="9" fill="#bae6fd" stroke="#0284c7"/>
+    <text x="114" y="25" font-size="14" font-weight="700" fill="#075985" text-anchor="middle">cm4.x（低 32 位）</text>
+    <text x="114" y="45" font-size="13" fill="#0c4a6e" text-anchor="middle" font-family="Consolas,monospace">lz = 0, 1</text>
+    <rect x="240" y="0" width="228" height="58" rx="9" fill="#bbf7d0" stroke="#16a34a"/>
+    <text x="354" y="25" font-size="14" font-weight="700" fill="#166534" text-anchor="middle">cm4.y（高 32 位）</text>
+    <text x="354" y="45" font-size="13" fill="#14532d" text-anchor="middle" font-family="Consolas,monospace">lz = 2, 3</text>
+  </g>
+  <g font-family="Consolas,monospace" font-size="14" fill="#334155">
+    <text x="68" y="454">qb = (qx&amp;3) + 4*(qy&amp;3) + 16*(qz&amp;3)</text>
+    <text x="68" y="478">bit = ((qb &lt; 32 ? cm4.x : cm4.y) &gt;&gt; (qb &amp; 31)) &amp; 1u</text>
+  </g>
+
+  <!-- right: LDS window -->
+  <g filter="url(#sh)">
+    <rect x="606" y="106" width="550" height="398" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+    <text x="630" y="144" font-size="19" font-weight="700" fill="#0f172a">C. 每个工作组的 4×4×4 块窗口（LDS）</text>
+  </g>
+  <!-- grid of 4x4 blocks with center highlighted -->
+  <g transform="translate(654,178)">
+    <rect x="0" y="0" width="200" height="200" rx="8" fill="#f8fafc" stroke="#94a3b8"/>
+    <g stroke="#cbd5e1" stroke-width="1.5">
+      <line x1="50" y1="0" x2="50" y2="200"/><line x1="100" y1="0" x2="100" y2="200"/><line x1="150" y1="0" x2="150" y2="200"/>
+      <line x1="0" y1="50" x2="200" y2="50"/><line x1="0" y1="100" x2="200" y2="100"/><line x1="0" y1="150" x2="200" y2="150"/>
+    </g>
+    <rect x="100" y="100" width="50" height="50" fill="#7dd3fc" stroke="#0284c7" stroke-width="2"/>
+    <circle cx="125" cy="125" r="7" fill="#0f172a"/>
+    <text x="137" y="120" font-size="12" fill="#075985">相机所在块</text>
+    <text x="100" y="-8" font-size="12" fill="#64748b">每格 = 1 个 4³ 块</text>
+  </g>
+  <g font-family="Consolas,monospace" font-size="14" fill="#334155">
+    <text x="886" y="198">sh_m4[64]  // shared uvec2</text>
+    <text x="886" y="226">lx = k &amp; 3</text>
+    <text x="886" y="250">ly = (k &gt;&gt; 2) &amp; 3</text>
+    <text x="886" y="274">lz = k &gt;&gt; 4</text>
+    <text x="886" y="300" fill="#64748b">k = lx + 4*ly + 16*lz</text>
+  </g>
+  <text x="630" y="414" font-size="15" fill="#334155">32 个线程每人搬 2 项 → <tspan font-weight="700" fill="#0f172a">64 项 = 512 B LDS</tspan>，整帧复用。</text>
+  <text x="630" y="440" font-size="15" fill="#334155">一个 8×4 tile 的 32 条射线共用；窗口外才回 SSBO。</text>
+  <text x="630" y="466" font-size="14" fill="#64748b">只有跨 4³ 块边界才作废 cg4 缓存 / 重取 cm4。</text>
+
+  <text x="44" y="538" font-size="13" fill="#64748b">边界约定：窗口内走 LDS；越界块返回 0 掩码；世界坐标经窗口偏移 u_off（OX/OZ）换算成局部块坐标后再查表。</text>
+</svg>
