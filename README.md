@@ -15,6 +15,10 @@ BoundLopeGL
 - 两种可选的安全跳跃：SDF 距离场（chamfer 1/√2/√3 两遍扫描）、4 格/16 格距离场金字塔
 - 逐像素：面法线光照 + 天光/方块光双通道（各 0..15）+ 角点插值 AO + 贴图集采样
 - 方块六面独立贴图：+X/-X/+Y/-Y/+Z/-Z 各自一张图；旧的 top/side/bottom/tex 自动兜底，旧场景不用改
+- 方块贴图使用 2D 图集（16×16 图块方阵，每行 2 的幂）：不再申请纹理数组，不受 Intel 2048 层上限
+  限制；130 个方块 ID 只需 1024×1024 图集，全部用整数 texelFetch 精确取图块
+- 方块 ID 上限提高到 2048（0=空气）：W3D 改为 uint16，GPU 侧是 R16UI 3D 纹理；2048 号方块需要
+  61470 个 mip 图块，2D 图集 256 列 4096×4096（64 MB）；超过 2048 直接明确报错
 - 透明面按距离累加 alpha，累积不透明度到 0.95 提前收束
 - 输出一张 RGBA8 纹理：RGB 是颜色，A 是命中距离 / 视距，雾深白送
 - 最多 32 个带朝向、带面部贴图的可动 SDF 盒，走同一条射线求交
@@ -44,6 +48,8 @@ tools/embed_shader.py   把 .glsl 拼回 .py 里那份自包含副本（--check 
 GPU_CS        计算着色器全文（三级跳、SDF/金字塔、AO、图集、雾、混合、统计计数器），
               由 shader/boundlope.glsl 生成出来的一份副本
 _pack_m4      体素表 → 4³ 块位掩码（bit = lx + 4*ly + 16*lz）
+_atlas_dims   方块贴图 2D 图集尺寸计算（cols 取 2 的幂，超 2D 纹理上限报错）
+_pack_atlas2d mip 图块数组 → 2D 图集（图块号换算成行列，未用槽留 0）
 _sdf_sweep    chamfer 1/√2/√3 两遍扫描，到最近实体的距离（只低估，不高估）
 _sdf_full     全图重算距离场
 _sdf_patch    改一格只重算半径 16 的窗口、写回半径 8，结果等价于全图重算
@@ -115,13 +121,13 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 **运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
 的那一条：
 
-    python BoundLopeGL-release-v1.5.0.py scenes/demo    # 发行版就叫这个
+    python BoundLopeGL-release-v1.5.2.py scenes/demo    # 发行版就叫这个
     python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
 
 **scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
 要一起下、放在同一层目录：
 
-    BoundLopeGL-release-v1.5.0.py
+    BoundLopeGL-release-v1.5.2.py
     scenes/
       demo/          scene.json、blocks.json、tex/*.png
       demo_big/      同上，方块是 4 格大的
@@ -138,10 +144,10 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 
 换任意场景目录都行，窗口尺寸可选：
 
-    python BoundLopeGL-release-v1.5.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
-    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800 --view-dist 160 # 视距改成 160 格（1..1024）
+    python BoundLopeGL-release-v1.5.2.py scenes/demo_big
+    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
+    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800 --view-dist 160 # 视距改成 160 格（1..1024）
 
 引擎默认按 480×300 渲染，窗口只是把它放大；想改渲染分辨率就加 `--res 宽 高`（宽要能被 8 整除、
 高要能被 4 整除，比如 `--res 960 600`），FOV 会按新宽度自动重算焦距，画面比例不变。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的
@@ -158,12 +164,12 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 所以改渲染的流程是三行：
 
     # 1. 编辑 shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.5.0.py     # 2. 同步进引擎文件
-    python BoundLopeGL-release-v1.5.0.py scenes/demo               # 3. 跑
+    python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py     # 2. 同步进引擎文件
+    python BoundLopeGL-release-v1.5.2.py scenes/demo               # 3. 跑
 
 改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.5.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py --check
 
 它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
 
@@ -180,7 +186,7 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 能加载：
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.5.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.5.2.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -278,7 +284,7 @@ release()
 --------
 体素数组都是 [x, y, z] 顺序的 numpy 数组（上传成 texture3d 后内部按 (z, y, x) 采样）。
 
-    W3D      uint8  (X, Y, Z)        方块 id，0 = 空气；X/Y/Z 各 1..1024，默认 (128, 96, 128)
+    W3D      uint16 (X, Y, Z)        方块 id，0 = 空气，范围 0..2048；X/Y/Z 各 1..1024，默认 (128, 96, 128)
     LIGHT    uint8  (X, Y, Z)        天光 0..15
     BLIGHT   uint8  (X, Y, Z)        方块光 0..15
     MACRO    int32  (GX, GY, GZ)     16³ 粗盒占用，0 = 空，非 0 = 盒里有东西；
@@ -517,7 +523,8 @@ behavior_pack/behavior.json，找不到当没有（见「动态体素」）。�
 
 world 有三种写法（尺寸由 `.npy` 数组形状或 `world.size` 指定，三轴各自 1..1024）：
 
-    {"source": "world.npy"}                            uint8 (X, Y, Z)，[x, y, z] 索引；尺寸直接取数组形状
+    {"source": "world.npy"}                            uint8 / uint16 (X, Y, Z)，方块 id 0..2048，[x, y, z] 索引；
+                                                       尺寸直接取数组形状（旧 uint8 文件自动升位）
     {"source": "height.png", "size": [X, Y, Z], ...}   灰度高度图；图片行是 z、列是 x；
                                                        "maxh": 20 映射灰度 0..255 到高度 0..maxh，
                                                        每列最上面那一格换成 "surface"（可选）
@@ -563,12 +570,19 @@ blocks.json：
 
 - Python 侧加载时用 numpy 生成 16→8→4→2→1 五级金字塔：每级 2×2 盒式下采样，RGB 按 alpha 加权
   平均（全透明像素的 RGB 不拉黑颜色），alpha 单独平均。
-- 贴图是 RGBA8UI 整数纹理，不能走硬件 mipmap/过滤，所以五级全塞进同一个纹理数组的追加层：
-  层号 = 原层 + lod × 基础层数（demo 是 15 个基础层 → 75 层，uniform `u_txn` 传基础层数）。
+- 贴图是 RGBA8UI 整数纹理，不能走硬件 mipmap/过滤，所以五级全塞进同一张 2D 图集：每张 16×16
+  小图是一个图块，图块号 = 原层 + lod × 基础层数（demo 是 30 个基础图块 → 150 个图块，图集 16 列
+  256×256；130 个方块 ID / 780 个基础图块 → 3900 个图块，图集 64 列 1024×1024；2048 号方块 /
+  12294 个基础图块 → 61470 个图块，图集 256 列 4096×4096）。
+- 图集每行 cols 取不小于 sqrt(总图块数) 的最小 2 的幂，着色器用位运算把图块号换算成图块行列：
+  `((L & (TEXCOLS-1))*16 + x, (L >> TEXSHIFT)*16 + y)`，再用 `texelFetch(usampler2D, ivec2, 0)`
+  精确取 texel；没有滤波/环绕，图块之间不会渗色。`TEXCOLS/TEXSHIFT` 由引擎在编译前注入；图集边长
+  超过 GL_MAX_TEXTURE_SIZE 时直接报错，不会悄悄画错。
 - 着色器命中后自己算 LOD：像素世界宽度 = 命中距离 / fl，除入射角余弦换成表面步长，再除「该面
-  世界边长 / 16」（自定义方块尺寸自动适用），取 u/v 两方向最大值，log2 得 0..4 级；整数纹理用
-  `texelFetch(..., lod)` 取两级并按小数位线性混合（三线性）。
-- 只作用于方块图集 u_tex；.vox 模型是按体素查调色板的纯色，不走这张贴图，自然不受影响。
+  世界边长 / 16」（自定义方块尺寸自动适用），取 u/v 两方向最大值，log2 得 0..4 级；用
+  `texelFetch` 取两级图块并按小数位线性混合（三线性）。
+- 只作用于方块贴图 u_tex；.vox 模型是按体素查调色板的纯色，不走这张贴图，自然不受影响。
+  这项改动只换贴图的存放布局：旧场景贴图的每个 mip 图块逐字节不变，逐像素/深度回归 0 差异。
 - 开关：scene.json 里 `"render": {"mip": false}`，或运行时 `eng.mip = 0`；关闭后贴图采样回到
   MIP 前的做法。LOD=0（像素覆盖不到 1 个纹素）的像素采样不变，只有远处会变。实测默认视角远景约 65% 像素改色、近处 0%，横向高频噪声约减半（3.78→1.81）；
   开销在噪声内（相对关 MIP 的耗时差 0~1%，4K 中位差 2% 但最小值几乎相同）。
@@ -606,9 +620,12 @@ blocks.json：
    `FOG0/FOGK`、步数上限 `MAXIT`。三轴 1..1024，内部补齐到 16 的倍数；视距 1..1024，默认 80。
    默认 128×96×128、视距 80 生成的常量与旧版等价，输出和性能不变。渲染分辨率默认 480×300，
    可以构造时传 `rw=`/`rh=` 或命令行 `--res 宽 高` 覆盖，宽须整除 8、高须整除 4，不合法直接报错。
-7. 贴图是整数纹理，硬件 mipmap/过滤都用不了：五级 mip 手工存在纹理数组追加层里（层号 = 原层 +
-   lod × 基础层数 u_txn），采样一律 texelFetch 指定坐标，LOD 由着色器按像素张角×距离自算。
-   改图集尺寸（16）时 mip 级数、`16>>l0`、`16.0/(eu*cn)` 这些常数要一起改。
+7. 方块贴图是 2D RGBA8UI 图集，不是纹理数组：五级 mip 图块按 16×16 方阵打包（每行 TEXCOLS 个，
+   2 的幂），图块号 = 原层 + lod × 基础图块数 u_txn；采样一律 texelFetch 指定整数坐标，LOD 由
+   着色器按像素张角×距离自算。不用纹理数组是为了绕开 Intel 的 2048 层上限。方块 ID 范围固定为
+   0..2048（0=空气），W3D 用 uint16 / R16UI 存储并校验范围；2048 号区块需要 61470 个 mip 图块，
+   图集为 256 列 4096×4096（64 MB），只受 2D 边长 GL_MAX_TEXTURE_SIZE 校验约束（本机 16384）。
+   改图块尺寸（16）时 mip 级数、`16>>l0`、`16.0/(eu*cn)` 这些常数要一起改。
 
 这几条都发生在 `shader/boundlope.glsl` 里，改完跑一次 `tools/embed_shader.py` 同步进 .py。
 
@@ -656,6 +673,26 @@ v1.5.0 默认世界 + 默认视距 80 的回归性能（demo_big，无实例，�
 也就是默认参数下帧率和上一版持平；世界尺寸/视距参数化没有给旧场景增加开销。自定义视距的代价只
 落在空走射线上（demo_big，480×300，同视角）：视距 80 约 2243 fps、160 约 1568 fps、320 约 1099
 fps、1024 约 414 fps；天空占比越高、视距越长，下降越明显。这是预期行为，默认 80 不受影响。
+
+v1.5.1 全 2D 图集回归性能（demo_big，无实例，默认世界/默认视距；与 v1.5.0 纹理数组逐帧配对交替
+测中位帧时间比，抵消机器后台负载）：
+
+    分辨率         新/旧帧时间比      变化
+    480×300        0.9984            -0.16%（约 0.485 ms / 2060 fps）
+    1920×1080      1.0064            +0.64%
+    2880×1800      1.0002            +0.02%
+
+三项都在噪声内，没有可测性能下降；2D 图集的额外成本只有每个命中像素几次整数位运算/地址计算。
+
+v1.5.2 方块 ID 上限 2048（W3D 从 uint8 宽到 uint16 / R16UI）回归性能（demo_big，无实例，默认
+世界/默认视距；与 v1.5.1 逐帧配对交替测中位帧时间比）：
+
+    分辨率         新/旧帧时间比      变化
+    480×300        0.9982            -0.18%
+    1920×1080      0.9997            -0.03%
+    2880×1800      0.9987            -0.13%
+
+三项均在噪声内，没有可测性能下降；只有 W3D 3D 纹理从每格 1 字节变为 2 字节，采样指令数不变。
 
 模型实例的代价（配对交替测量，插了 finish 的纯 GPU 时间，同位相机）：
 

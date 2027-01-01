@@ -19,7 +19,7 @@
 layout(local_size_x=8,local_size_y=4) in;      // 8x4=32 像素一个 tile；480/8=60、300/4=75，正好整除
 layout(rgba8,binding=0) uniform image2D img_out;
 
-uniform usampler3D u_w3d;
+uniform usampler3D u_w3d;        // 方块 id：每格 uint16（R16UI，0=空气，最大 2048）
 uniform usampler3D u_light;
 uniform usampler3D u_blight;
 uniform usampler3D u_sdf;
@@ -30,7 +30,7 @@ layout(std430,binding=1) buffer Mac4Buf{uvec2 m4[];};
 layout(std430,binding=2) buffer StatBuf{uint stat[];};
 layout(std430,binding=3) buffer WorkBuf{uint work[];};     // v1.3 持久工作组队列：work[0]=下一个要发的 tile 号，work[1]=收工计数（最后一个退出的清零）
 uniform int u_stat;
-uniform usampler2DArray u_tex;
+uniform usampler2D u_tex;              // 方块贴图 2D 图集：图块 = 基础层号 + lod*u_txn，再换算成图集行列
 uniform int u_txn,u_mip;         // 贴图 mip 金字塔：u_txn=基础层数（低层偏移 lod*u_txn），u_mip=0 关/1 开
 uniform usampler2D u_sface;
 uniform usampler3D u_bid;        // 每格一个 uint16：这一格属于几号自定义方块，0=普通格
@@ -64,6 +64,7 @@ const int MX=32,MY=24,MZ=32;
 const float FARFOG=80.0;
 const float FOG0=52.0,FOGK=0.083;
 const int MAXIT=128;
+const int TEXCOLS=16,TEXSHIFT=4;   // 2D 图集每行图块数（2 的幂）与位移；引擎按实际贴图数量注入
 
 shared uvec2 sh_m4[64];        // 相机所在块 ±2 的 4x4x4 块掩码，一个 tile 的 32 个像素共用同一份
 shared int sh_bx,sh_by,sh_bz;   // 窗口原点块坐标，拆三个 int：shared 里的 ivec3 是 16 字节对齐，Intel 驱动上容易错位
@@ -714,12 +715,16 @@ void main(){
         int s0=16>>l0;
         int tx=int(u*float(s0));if(tx<0)tx=0;else if(tx>=s0)tx=s0-1;
         int ty=int(v*float(s0));if(ty<0)ty=0;else if(ty>=s0)ty=s0-1;
-        vec4 c=vec4(texelFetch(u_tex,ivec3(tx,ty,bl+l0*u_txn),0));
+        int tl0=bl+l0*u_txn;                         // 图块号：仍是 原层号 + lod*基础层数
+        int ax0=(tl0&(TEXCOLS-1))*16,ay0=(tl0>>TEXSHIFT)*16;
+        vec4 c=vec4(texelFetch(u_tex,ivec2(ax0+tx,ay0+ty),0));
         if(fr>0.001&&l0<4){                          // 三线性：两级 mip 之间按小数位混合
             int l1=l0+1,s1=16>>l1;
             int x1=int(u*float(s1));if(x1<0)x1=0;else if(x1>=s1)x1=s1-1;
             int y1=int(v*float(s1));if(y1<0)y1=0;else if(y1>=s1)y1=s1-1;
-            c=mix(c,vec4(texelFetch(u_tex,ivec3(x1,y1,bl+l1*u_txn),0)),fr);
+            int tl1=bl+l1*u_txn;
+            int ax1=(tl1&(TEXCOLS-1))*16,ay1=(tl1>>TEXSHIFT)*16;
+            c=mix(c,vec4(texelFetch(u_tex,ivec2(ax1+x1,ay1+y1),0)),fr);
         }
         r=c.r;g=c.g;b=c.b;fal=c.a/255.0;
         }

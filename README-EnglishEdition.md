@@ -20,6 +20,12 @@ Features
   corner-interpolated AO + texture atlas sampling
 - Per-block six-face textures: +X/-X/+Y/-Y/+Z/-Z can each use a different tile; legacy
   top/side/bottom/tex keys fall back automatically, so old scenes keep working
+- Block textures live in a 2D atlas (a square grid of 16x16 tiles, power-of-two columns): no
+  texture array, so the Intel 2048-layer limit no longer applies; 130 block IDs need only a
+  1024x1024 atlas, sampled exactly with integer texelFetch
+- Block ID limit raised to 2048 (0 = air): W3D is now uint16 and the GPU texture is R16UI;
+  block ID 2048 needs 61470 mip tiles, a 256-column 4096x4096 (64 MB) 2D atlas; IDs above 2048
+  fail with a clear error
 - Alpha-blended faces accumulate front to back and terminate early once opacity reaches 0.95
 - Output is one RGBA8 texture: RGB is color, A is hit distance / view distance, so fog depth comes free
 - Up to 32 dynamic SDF boxes with orientation and a face texture, intersected by the same ray
@@ -52,6 +58,8 @@ Inside the engine file (running that .py is all you need; .glsl is never read at
 GPU_CS        the full compute shader (three-level hops, SDF/pyramid, AO, atlas, fog, blending,
               statistics counters), generated from shader/boundlope.glsl
 _pack_m4      voxel array -> 4^3 block bitmask (bit = lx + 4*ly + 16*lz)
+_atlas_dims   block-texture 2D atlas sizing (power-of-two columns, errors past the 2D texture limit)
+_pack_atlas2d mip tile array -> 2D atlas (tile index to row/column mapping, unused slots stay 0)
 _sdf_sweep    chamfer 1/sqrt2/sqrt3, two sweeps, distance to the nearest solid cell
               (always underestimates, never overshoots)
 _sdf_full     recompute the whole field
@@ -127,13 +135,13 @@ Running it
 Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
 command is not always the same one:
 
-    python BoundLopeGL-release-v1.5.0.py scenes/demo    # that is the release file name
+    python BoundLopeGL-release-v1.5.2.py scenes/demo    # that is the release file name
     python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
 
 The scenes folder is required. Without it there is no world to load and the engine has nothing
 to draw, so download scenes/ together with the .py file and keep the two side by side:
 
-    BoundLopeGL-release-v1.5.0.py
+    BoundLopeGL-release-v1.5.2.py
     scenes/
       demo/          scene.json, blocks.json, tex/*.png
       demo_big/      the same, with 4-cell blocks
@@ -151,10 +159,10 @@ minute without it. After that every frame is GPU work.
 
 Any scene folder works, and the window size is optional:
 
-    python BoundLopeGL-release-v1.5.0.py scenes/demo_big
-    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
-    python BoundLopeGL-release-v1.5.0.py scenes/demo 1280 800 --view-dist 160 # view distance 160 cells (1..1024)
+    python BoundLopeGL-release-v1.5.2.py scenes/demo_big
+    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800
+    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
+    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800 --view-dist 160 # view distance 160 cells (1..1024)
 
 By default the engine renders at 480x300 and the window only scales that up. To change the render
 resolution pass `--res W H` (W must be divisible by 8, H by 4, e.g. `--res 960 600`); the focal
@@ -176,13 +184,13 @@ never read at run time, one .py is still the whole program.
 So changing anything about rendering is three lines:
 
     # 1. edit shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.5.0.py     # 2. splice it into the engine
-    python BoundLopeGL-release-v1.5.0.py scenes/demo               # 3. run
+    python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py     # 2. splice it into the engine
+    python BoundLopeGL-release-v1.5.2.py scenes/demo               # 3. run
 
 Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
 running the old copy. One command tells you where you stand:
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.5.0.py --check
+    python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py --check
 
 It compares without writing, exits with code 1 when the two disagree, and prints both line counts
 and SHA-256 hashes.
@@ -203,7 +211,7 @@ The file is a program, not a tidy module, so import it by path under whatever na
 that works even when the file name contains dashes:
 
     import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.5.0.py")
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.5.2.py")
     blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
 
     ctx = moderngl.create_standalone_context(require=430)
@@ -314,7 +322,7 @@ Data formats
 Voxel arrays are numpy arrays in [x, y, z] order (they become texture3d objects that are sampled
 as (z, y, x) internally).
 
-    W3D      uint8  (X, Y, Z)        block id, 0 = air; X/Y/Z are 1..1024, default (128, 96, 128)
+    W3D      uint16 (X, Y, Z)        block id, 0 = air, range 0..2048; X/Y/Z are 1..1024, default (128, 96, 128)
     LIGHT    uint8  (X, Y, Z)        sky light, 0..15
     BLIGHT   uint8  (X, Y, Z)        block light, 0..15
     MACRO    int32  (GX, GY, GZ)     16^3 brick occupancy, 0 = empty, non-zero = something inside;
@@ -601,8 +609,8 @@ looks like.
 
 world takes one of three forms (size comes from the `.npy` shape or `world.size`, each axis 1..1024):
 
-    {"source": "world.npy"}                            uint8 (X, Y, Z), indexed [x, y, z]; the size is
-                                                       taken directly from the array shape
+    {"source": "world.npy"}                            uint8 / uint16 (X, Y, Z), block ids 0..2048,
+                                                       indexed [x, y, z]; old uint8 files are widened automatically
     {"source": "height.png", "size": [X, Y, Z], ...}   greyscale height; row is z, column is x;
                                                        "maxh": 20 maps grey 0..255 to height 0..maxh,
                                                        and the topmost cell of each column becomes
@@ -656,14 +664,22 @@ Block-atlas textures (blocks.json) get mip-mapping by default to fight shimmer/m
 - On load, numpy builds a 16→8→4→2→1 pyramid by 2x2 box filtering: RGB is alpha-weighted (fully
   transparent pixels never darken the colour) and alpha is averaged on its own.
 - The atlas is an RGBA8UI integer texture, which cannot use hardware mipmaps/filtering, so all
-  five levels live in extra layers of the same texture array: layer = original layer + lod *
-  base layer count (15 base layers in demo -> 75 layers; uniform `u_txn` carries the base count).
+  five levels are packed as 16x16 tiles into one 2D atlas: tile index = original tile + lod *
+  base tile count (demo has 30 base tiles -> 150 tiles in a 16-column 256x256 atlas; 130 block
+  IDs / 780 base tiles -> 3900 tiles in a 64-column 1024x1024 atlas; block ID 2048 / 12294 base
+  tiles -> 61470 tiles in a 256-column 4096x4096 atlas).
+- The number of columns is the smallest power of two >= sqrt(total tiles); the shader maps a tile
+  index to row/column with bit operations: `((L & (TEXCOLS-1))*16 + x, (L >> TEXSHIFT)*16 + y)`
+  and fetches the exact texel with `texelFetch(usampler2D, ivec2, 0)` -- no filtering/wrap, so
+  tiles cannot bleed into each other. `TEXCOLS/TEXSHIFT` are injected before compilation; an atlas
+  larger than GL_MAX_TEXTURE_SIZE fails loudly instead of rendering wrong.
 - At a hit the shader derives LOD itself: world width of a pixel = hit distance / fl, divided by
   the incidence cosine to get the surface step, then divided by face world extent / 16 (custom
   block sizes work automatically); take the max of the u/v directions, log2 gives level 0..4,
-  and `texelFetch(..., lod)` fetches two levels blended by the fractional part (trilinear).
-- Applies to the block atlas `u_tex` only; .vox models shade by palette lookup per voxel and
-  never touch this texture, so they are unaffected.
+  and `texelFetch` fetches the two tiles, blended by the fractional part (trilinear).
+- Applies to the block-texture atlas `u_tex` only; .vox models shade by palette lookup per voxel
+  and never touch this texture, so they are unaffected. This change only moves where tiles are
+  stored: every mip tile of legacy scenes is byte-identical, and pixel/depth regression is 0 diff.
 - Switch: `"render": {"mip": false}` in scene.json or `eng.mip = 0` at run time; off falls back
   to the pre-mip texture sampling path. Pixels with LOD=0 (less than one texel per pixel) keep
   their sampling unchanged; only distance changes. Measured: ~65% of far-field
@@ -710,11 +726,14 @@ Invariants (read this before touching the shader)
    equivalent to the previous release, so output and performance are unchanged. Render resolution
    defaults to 480x300 and can be overridden per engine via `rw=`/`rh=` or from the command line
    with `--res W H` (W must be divisible by 8 and H by 4, otherwise it fails loudly).
-7. The atlas is an integer texture: hardware mipmaps and filtering are unavailable. The five mip
-   levels are stored by hand in extra layers of the texture array (layer = base layer + lod *
-   base count u_txn), sampled with texelFetch at explicit coordinates, and LOD is computed in
-   the shader from pixel angle x distance. If you change the atlas size (16), update the level
-   count and constants such as `16>>l0` and `16.0/(eu*cn)` together.
+7. Block textures are a 2D RGBA8UI atlas, not a texture array: the five mip levels are packed
+   as 16x16 tiles into a square grid (power-of-two columns TEXCOLS), tile index = base tile + lod
+   * base tile count u_txn; sampling always uses texelFetch at explicit integer coordinates and
+   LOD is computed in the shader from pixel angle x distance. Avoiding a texture array sidesteps
+   Intel's 2048-layer cap. Block IDs are fixed to range 0..2048 (0 = air); W3D is uint16 / R16UI
+   and range-checked. Block ID 2048 needs 61470 mip tiles -> a 256-column 4096x4096 atlas
+   (64 MB), subject only to the 2D GL_MAX_TEXTURE_SIZE check (16384 here). If you change the tile
+   size (16), update the level count and constants such as `16>>l0` and `16.0/(eu*cn)` together.
 
 All of these live in `shader/boundlope.glsl`; after editing, run `tools/embed_shader.py` to splice
 it into the .py.
@@ -775,6 +794,30 @@ size and view distance adds no cost to legacy scenes. Custom view distance only 
 ray steps (demo_big, 480x300, same view): view distance 80 is about 2243 fps, 160 about 1568 fps,
 320 about 1099 fps and 1024 about 414 fps; more sky in the view and a longer distance make the drop
 more visible. That is expected, and the default 80 is untouched.
+
+v1.5.1 all-2D-atlas regression performance (demo_big, no instances, default world/view distance;
+paired frame-by-frame alternating median frame-time ratio against v1.5.0's texture array, which
+cancels background machine load):
+
+    Resolution     new/old frame time    Change
+    480x300        0.9984                -0.16% (about 0.485 ms / 2060 fps)
+    1920x1080      1.0064                +0.64%
+    2880x1800      1.0002                +0.02%
+
+All three are within noise; no measurable slowdown. The only extra cost of the 2D atlas is a few
+integer bit/address operations per hit pixel.
+
+v1.5.2 block-ID-2048 regression performance (W3D widened from uint8 to uint16 / R16UI; demo_big,
+no instances, default world/view distance; paired frame-by-frame alternating median frame-time
+ratio against v1.5.1):
+
+    Resolution     new/old frame time    Change
+    480x300        0.9982                -0.18%
+    1920x1080      0.9997                -0.03%
+    2880x1800      0.9987                -0.13%
+
+All three are within noise; no measurable slowdown. Only the W3D 3D texture grew from 1 to 2 bytes
+per cell; the instruction count is unchanged.
 
 What model instances cost (paired/interleaved measurement, pure GPU time with a finish):
 

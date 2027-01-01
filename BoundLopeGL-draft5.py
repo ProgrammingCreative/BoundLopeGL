@@ -38,6 +38,8 @@
 只有整块同一 id 才合并。没有 size 的场景 BID 全 0，走原来的格子路径，开销只是一次纹理读 + 一次比较。
 方块贴图：每块 6 层，按面给图：+x/-x/+y/-y/+z/-z 对应 +X/-X/+Y(顶)/-Y(底)/+Z/-Z 六个面；旧写法
 top/side/bottom/tex 仍兼容（+y→top、-y→bottom、四个侧面→side，再退回 tex/color），旧场景不用改。
+方块 ID 范围 0..2048（0=空气）：W3D 每格一个 uint16，GPU 侧是 R16UI 3D 纹理；2048 号方块的五级
+mip 图块共 2049×6×5=61470 个，2D 图集为 256 列 4096×4096（64MB RGBA8）。
 
 模型实例：导 .vox，方块之外还能画任意形状。"塞进一格的小模型"和"跨多格的大模型"是同一套机制，
 区别只在每格塞几个模型体素：k 等于模型边长就是任意形状的体素（1 小号 = 1/k 格），k 小于边长就是
@@ -54,7 +56,7 @@ CPU 每帧算 3×3 旋转矩阵交给着色器，着色器把射线绕模型中�
 和颜色；主循环里只有一句 if，三个跳跃开关一行都不用改。整条分支在编译期可剥离，没有动态实例时零成本。
 
 【怎么用】
-    python BoundLopeGL-release-v1.5.0.py scenes/demo                # 直接开窗口跑，要 pygame-ce
+    python BoundLopeGL-release-v1.5.2.py scenes/demo                # 直接开窗口跑，要 pygame-ce
     eng=BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,TEXS,TEXA,S_FACE)   # ctx 要 require=430
     eng.sync(W3D,LIGHT,BLIGHT,MACRO)                              # 只在世界真变了才调
     eng.render((cx,cy,cz),yaw,pitch,OX,OZ,LD,sheep,AO_ON,SKIP16,FL)
@@ -62,9 +64,12 @@ CPU 每帧算 3×3 旋转矩阵交给着色器，着色器把射线绕模型中�
     eng.img                                                        # 输出纹理，直接拿去放大/后处理
 
 贴图 mipmap：16x16 图集在 Python 侧用 numpy 生成 16→8→4→2→1 五级手工金字塔（alpha 加权 2x2 盒式下采样，
-透明像素的 RGB 不参与平均），五级全塞进同一个 RGBA8UI 纹理数组（层号 = 原层 + lod * 基础层数，整数纹理不能
-用硬件过滤）。着色器命中后按“像素张角 x 命中距离 / 入射角余弦 / 该面世界边长”算 LOD，texelFetch 到对应层并
-在两级之间线性混合（三线性）。默认开；scene.json 的 render.mip=false 或 eng.mip=0 关闭，关掉时与旧版逐位一致。
+透明像素的 RGB 不参与平均），五级全塞进同一张 RGBA8UI 2D 图集（每张 16x16 小图是一个图块，图块号 = 原层 +
+lod * 基础层数；整数纹理不能用硬件过滤，图集每行 2 的幂个图块，行列用位运算换算）。不占纹理数组的 2048 层
+上限；方块 ID 明确限制在 0..2048，2048 号方块对应 61470 个 mip 图块，图集 4096x4096，仍在 2D 纹理边长
+上限内。着色器命中后按“像素张角 x 命中
+距离 / 入射角余弦 / 该面世界边长”算 LOD，texelFetch 精确取到对应图块并做三线性混合。默认开；scene.json 的
+render.mip=false 或 eng.mip=0 关闭，关掉时与旧版逐位一致。
 
 世界尺寸三轴各自 1..1024：.npy 按数组形状，生成器/高度图在 scene.json 的 world.size 写 [X,Y,Z]，
 旧场景不写就是 128x96x128。内部每轴补齐到 16 的倍数（补出来的是空气），逻辑边界按真实尺寸。
@@ -90,6 +95,7 @@ WX,WY,WZ=128,96,128        # 默认世界尺寸（格）；自定义场景按 .n
 RW,RH=480,300              # 默认渲染分辨率（宽要整除 8、高要整除 4）；可用 --res 或 BoundLopeGL(rw=,rh=) 改
 FARFOG=80.0                # 默认最远命中距离；自定义用 view_dist（1..1024），alpha 存 tmin/view_dist
 _WORLD_MAX=1024            # 世界单轴尺寸上限、视距上限
+_BLOCK_ID_MAX=2048         # 方块 id 上限（0=空气，1..2048）；W3D 用 uint16 存，贴图图集按最大 id 紧凑分配
 _DEFAULT_WS=(WX,WY,WZ)     # 旧场景没写尺寸时的默认世界大小
 
 def _check_ws(shape):      # 世界尺寸校验：三轴 1..1024；返回 int 三元组
@@ -105,6 +111,14 @@ def _pad_arr(a,ps,fill=0):      # 逻辑尺寸数组 → 补齐数组（补出�
     out=np.full(ps,fill,dtype=a.dtype)
     out[:a.shape[0],:a.shape[1],:a.shape[2]]=a
     return out
+
+def _w3_16(a,nm='W3D'):         # 方块世界统一成 uint16 并校验 id 范围 0..2048；旧 uint8 世界自动升位
+    a=np.asarray(a)
+    if a.size:
+        lo=int(a.min());hi=int(a.max())
+        if lo<0 or hi>_BLOCK_ID_MAX:
+            raise ValueError('%s 里的方块 id 必须在 0..%d 之间（实际 %d..%d）'%(nm,_BLOCK_ID_MAX,lo,hi))
+    return np.ascontiguousarray(a,dtype=np.uint16)
 
 def _pack_m4(W3D):      # 4x4x4 一块一个 uint64 位掩码：bit=lx+4*ly+16*lz，bit0 放第一个格子；W3D 要已补齐到 4 的倍数
     X,Y,Z=W3D.shape;mx,my,mz=X//4,Y//4,Z//4
@@ -217,7 +231,7 @@ GPU_CS='''
 layout(local_size_x=8,local_size_y=4) in;      // 8x4=32 像素一个 tile；480/8=60、300/4=75，正好整除
 layout(rgba8,binding=0) uniform image2D img_out;
 
-uniform usampler3D u_w3d;
+uniform usampler3D u_w3d;        // 方块 id：每格 uint16（R16UI，0=空气，最大 2048）
 uniform usampler3D u_light;
 uniform usampler3D u_blight;
 uniform usampler3D u_sdf;
@@ -228,7 +242,7 @@ layout(std430,binding=1) buffer Mac4Buf{uvec2 m4[];};
 layout(std430,binding=2) buffer StatBuf{uint stat[];};
 layout(std430,binding=3) buffer WorkBuf{uint work[];};     // v1.3 持久工作组队列：work[0]=下一个要发的 tile 号，work[1]=收工计数（最后一个退出的清零）
 uniform int u_stat;
-uniform usampler2DArray u_tex;
+uniform usampler2D u_tex;              // 方块贴图 2D 图集：图块 = 基础层号 + lod*u_txn，再换算成图集行列
 uniform int u_txn,u_mip;         // 贴图 mip 金字塔：u_txn=基础层数（低层偏移 lod*u_txn），u_mip=0 关/1 开
 uniform usampler2D u_sface;
 uniform usampler3D u_bid;        // 每格一个 uint16：这一格属于几号自定义方块，0=普通格
@@ -262,6 +276,7 @@ const int MX=32,MY=24,MZ=32;
 const float FARFOG=80.0;
 const float FOG0=52.0,FOGK=0.083;
 const int MAXIT=128;
+const int TEXCOLS=16,TEXSHIFT=4;   // 2D 图集每行图块数（2 的幂）与位移；引擎按实际贴图数量注入
 
 shared uvec2 sh_m4[64];        // 相机所在块 ±2 的 4x4x4 块掩码，一个 tile 的 32 个像素共用同一份
 shared int sh_bx,sh_by,sh_bz;   // 窗口原点块坐标，拆三个 int：shared 里的 ivec3 是 16 字节对齐，Intel 驱动上容易错位
@@ -912,12 +927,16 @@ void main(){
         int s0=16>>l0;
         int tx=int(u*float(s0));if(tx<0)tx=0;else if(tx>=s0)tx=s0-1;
         int ty=int(v*float(s0));if(ty<0)ty=0;else if(ty>=s0)ty=s0-1;
-        vec4 c=vec4(texelFetch(u_tex,ivec3(tx,ty,bl+l0*u_txn),0));
+        int tl0=bl+l0*u_txn;                         // 图块号：仍是 原层号 + lod*基础层数
+        int ax0=(tl0&(TEXCOLS-1))*16,ay0=(tl0>>TEXSHIFT)*16;
+        vec4 c=vec4(texelFetch(u_tex,ivec2(ax0+tx,ay0+ty),0));
         if(fr>0.001&&l0<4){                          // 三线性：两级 mip 之间按小数位混合
             int l1=l0+1,s1=16>>l1;
             int x1=int(u*float(s1));if(x1<0)x1=0;else if(x1>=s1)x1=s1-1;
             int y1=int(v*float(s1));if(y1<0)y1=0;else if(y1>=s1)y1=s1-1;
-            c=mix(c,vec4(texelFetch(u_tex,ivec3(x1,y1,bl+l1*u_txn),0)),fr);
+            int tl1=bl+l1*u_txn;
+            int ax1=(tl1&(TEXCOLS-1))*16,ay1=(tl1>>TEXSHIFT)*16;
+            c=mix(c,vec4(texelFetch(u_tex,ivec2(ax1+x1,ay1+y1),0)),fr);
         }
         r=c.r;g=c.g;b=c.b;fal=c.a/255.0;
         }
@@ -996,8 +1015,11 @@ def _strip(src,tag):    # 把 //@<tag>_BEGIN@ ... //@<tag>_END@ 整段删掉：�
         src=src[:a]+src[b+len(e0):]
     return src
 
-def _build_src(ins,dyn,rw=RW,rh=RH,ws=(WX,WY,WZ),ps=None,view_dist=FARFOG):    # 按需要功能和引擎尺寸拼着色器
+def _build_src(ins,dyn,rw=RW,rh=RH,ws=(WX,WY,WZ),ps=None,view_dist=FARFOG,texcols=16):    # 按需要功能和引擎尺寸拼着色器
     ws=_check_ws(ws);ps=_pad_dims(ws) if ps is None else tuple(int(v) for v in ps)
+    tc=int(texcols)
+    if tc<1 or (tc&(tc-1)):raise ValueError('贴图图集每行图块数 %r 必须是 2 的幂'%(texcols,))
+    ts=tc.bit_length()-1
     vd=float(view_dist)
     if not (1.0<=vd<=_WORLD_MAX):raise ValueError('视距 %r 不合法：要在 1..%d 之间'%(view_dist,_WORLD_MAX))
     if abs(vd-80.0)<1e-9:fog0,fogk,maxit=52.0,0.083,128                  # 默认视距 80 与原版逐字一致
@@ -1007,13 +1029,15 @@ const int GX=%d,GY=%d,GZ=%d;
 const int MX=%d,MY=%d,MZ=%d;
 const float FARFOG=%r;
 const float FOG0=%r,FOGK=%r;
-const int MAXIT=%d;'''%(RW,RH,WX,WY,WZ,WX//16,WY//16,WZ//16,WX//4,WY//4,WZ//4,FARFOG,52.0,0.083,128)
+const int MAXIT=%d;
+const int TEXCOLS=%d,TEXSHIFT=%d;'''%(RW,RH,WX,WY,WZ,WX//16,WY//16,WZ//16,WX//4,WY//4,WZ//4,FARFOG,52.0,0.083,128,16,4)
     new='''const int RW=%d,RH=%d,WX=%d,WY=%d,WZ=%d;
 const int GX=%d,GY=%d,GZ=%d;
 const int MX=%d,MY=%d,MZ=%d;
 const float FARFOG=%r;
 const float FOG0=%r,FOGK=%r;
-const int MAXIT=%d;'''%(int(rw),int(rh),ws[0],ws[1],ws[2],ps[0]//16,ps[1]//16,ps[2]//16,ps[0]//4,ps[1]//4,ps[2]//4,vd,fog0,fogk,maxit)
+const int MAXIT=%d;
+const int TEXCOLS=%d,TEXSHIFT=%d;'''%(int(rw),int(rh),ws[0],ws[1],ws[2],ps[0]//16,ps[1]//16,ps[2]//16,ps[0]//4,ps[1]//4,ps[2]//4,vd,fog0,fogk,maxit,tc,ts)
     src=GPU_CS.replace(old,new)
     if src==GPU_CS and new!=old:raise ValueError('着色器常量块没匹配上：检查 _build_src 和 shader/boundlope.glsl')
     if not ins:src=_strip(src,'INS')
@@ -1028,7 +1052,7 @@ def _uni(p,name,v):        # uniform 被编译器裁掉（那条分支没编进�
 
 
 def _mip_layers(rgba):
-    """16x16 RGBA 纹理数组 → 五级手工 mip 金字塔（16/8/4/2/1），层号 = 原层 + lod*N。
+    """16x16 RGBA 贴图 → 五级手工 mip 图块数组（16/8/4/2/1），图块号 = 原层 + lod*N。
     RGB 按 alpha 加权平均（透明像素的 RGB 不参与，避免低层发黑），alpha 直接平均；每级 2x2 盒式。"""
     n=rgba.shape[0]
     out=np.zeros((n*5,16,16,4),np.uint8)
@@ -1045,6 +1069,35 @@ def _mip_layers(rgba):
         lev=np.concatenate([rgb,al[...,None]],axis=3)
         out[l*n:(l+1)*n,:s,:s]=np.clip(np.rint(lev),0,255).astype(np.uint8)
     return out
+
+
+def _atlas_dims(nlayers,max_tex):
+    """2D 图集的方阵布局：每边 cols 个 16x16 图块，cols 取不小于 sqrt(nlayers) 的最小 2 的幂（便于位运算）。
+    返回 (cols, shift, size)，图集像素尺寸为 size x size；超过显卡 2D 纹理边长上限就明确报错。"""
+    n=int(nlayers)
+    if n<1:raise ValueError('贴图图块数必须 >=1：%r'%(nlayers,))
+    cols=1
+    while cols*cols<n:cols<<=1
+    size=cols*16
+    if size>int(max_tex):
+        raise ValueError('方块贴图 2D 图集需要 %d 个 16x16 图块，最小图集 %dx%d 超过显卡 2D 纹理上限 %d'%(n,size,size,int(max_tex)))
+    return cols,cols.bit_length()-1,size
+
+def _pack_atlas2d(layers,cols):
+    """(总图块数,16,16,4) 的 RGBA8 mip 层数组 → (cols*16,cols*16,4) 的 2D 图集。
+    图块号 L 放在第 (L>>shift) 行、第 (L&(cols-1)) 列（从 0 起），图块内坐标不变；没用到的槽留 0。
+    排列方向必须和着色器里的 ((layer&(TEXCOLS-1))*16+x,(layer>>TEXSHIFT)*16+y) 完全一致。"""
+    layers=np.asarray(layers)
+    if layers.ndim!=4 or layers.shape[1:]!=(16,16,4):
+        raise ValueError('mip 层数组形状 %r 不对：应为 (图块数,16,16,4)'%(layers.shape,))
+    cols=int(cols)
+    if cols<1 or (cols&(cols-1)):raise ValueError('图集每行图块数 %r 必须是 2 的幂'%(cols,))
+    L=int(layers.shape[0])
+    if L>cols*cols:raise ValueError('mip 图块数 %d 超过图集容量 %d（cols=%d）'%(L,cols*cols,cols))
+    slot=np.zeros((cols*cols,16,16,4),np.uint8)
+    if L:slot[:L]=layers
+    atlas=slot.reshape(cols,cols,16,16,4).transpose(0,2,1,3,4).reshape(cols*16,cols*16,4)
+    return np.ascontiguousarray(atlas)
 
 
 class BoundLopeGL:
@@ -1068,17 +1121,22 @@ class BoundLopeGL:
         s.dynv=DYNV or {}                                     # look → {朝向: (z偏移,调色板行,k,三轴世界尺寸)}
         s.dyn_on=bool(s.dynv)                                 # 没有 look 就整段动态分支都不编
         px,py,pz=s.ps;mx,my,mz=px//4,py//4,pz//4;gx,gy,gz=px//16,py//16,pz//16
-        s.prog=ctx.compute_shader(_build_src(s.ins_on,s.dyn_on,s.rw,s.rh,ws=s.ws,ps=s.ps,view_dist=s.view_dist))
         rgba=np.ascontiguousarray(np.concatenate((TEXS,TEXA[...,None]),axis=3),dtype='u1')
-        s.texn=int(rgba.shape[0])                            # 基础层数：mip 低层接在后面，层号=原层+lod*texn
-        s.tex=ctx.texture_array((16,16,s.texn*5),4,_mip_layers(rgba),dtype='u1')   # 16→8→4→2→1 五级手工金字塔
+        if rgba.ndim!=4 or rgba.shape[1:]!=(16,16,4):
+            raise ValueError('TEXS/TEXA 形状不对：应为 (层数,16,16,3)/(层数,16,16)，实际 %r / %r'%(np.asarray(TEXS).shape,np.asarray(TEXA).shape))
+        s.texn=int(rgba.shape[0])                            # 基础图块数：mip 低层接在后面，图块号=原层+lod*texn
+        if s.texn<1:raise ValueError('方块贴图至少要有 1 层基础贴图')
+        maxtex=int((getattr(ctx,'info',{}) or {}).get('GL_MAX_TEXTURE_SIZE',16384))
+        s.texcols,s.texshift,s.texsize=_atlas_dims(s.texn*5,maxtex)   # 全部走 2D 图集，不再受纹理数组 2048 层限制
+        s.prog=ctx.compute_shader(_build_src(s.ins_on,s.dyn_on,s.rw,s.rh,ws=s.ws,ps=s.ps,view_dist=s.view_dist,texcols=s.texcols))
+        s.tex=ctx.texture((s.texsize,s.texsize),4,_pack_atlas2d(_mip_layers(rgba),s.texcols),dtype='u1')   # 16→8→4→2→1 五级手工金字塔
         s.sface=ctx.texture((16,16),4,
             np.ascontiguousarray(np.concatenate((S_FACE,np.full((16,16,1),255,dtype=np.uint8)),axis=2),dtype='u1'),dtype='u1')
         def _chk(a,nm):
             a=np.asarray(a)
             if a.shape!=s.ws:raise ValueError('%s 的尺寸 %r 跟世界尺寸 %r 对不上'%(nm,a.shape,s.ws))
             return a
-        w3=np.ascontiguousarray(_chk(W3D,'W3D'),dtype=np.uint8)
+        w3=_w3_16(_chk(W3D,'W3D'))
         li=np.ascontiguousarray(_chk(LIGHT,'LIGHT'),dtype=np.uint8);bl=np.ascontiguousarray(_chk(BLIGHT,'BLIGHT'),dtype=np.uint8)
         bid=np.zeros(s.ws,np.uint16) if BID is None else np.ascontiguousarray(_chk(BID,'BID'),dtype=np.uint16)
         iid=np.zeros(s.ws,np.uint16) if IID is None else np.ascontiguousarray(_chk(IID,'IID'),dtype=np.uint16)
@@ -1087,7 +1145,7 @@ class BoundLopeGL:
         mac=np.ascontiguousarray(mac,dtype=np.int32)
         s.w3dp=_pad_arr(w3,s.ps,0);s.lightp=_pad_arr(li,s.ps,0);s.blightp=_pad_arr(bl,s.ps,0)
         s.bidp=_pad_arr(bid,s.ps,0);s.iidp=_pad_arr(iid,s.ps,0)
-        s.w3d=ctx.texture3d((pz,py,px),1,s.w3dp,dtype='u1')
+        s.w3d=ctx.texture3d((pz,py,px),1,s.w3dp,dtype='u2')          # 方块 id 用 R16UI，最大 2048
         s.bid=ctx.texture3d((pz,py,px),1,s.bidp,dtype='u2')          # 每格属于哪个自定义方块，0=普通格
         btab=np.zeros((1,1,4),np.float32) if BTAB is None else np.ascontiguousarray(BTAB,dtype=np.float32)
         if btab.ndim!=3:btab=btab.reshape(1,-1,4)
@@ -1145,7 +1203,7 @@ class BoundLopeGL:
             a=np.asarray(a)
             if a.shape!=s.ws:raise ValueError('%s 的尺寸 %r 跟世界尺寸 %r 对不上'%(nm,a.shape,s.ws))
             return a
-        w3=np.ascontiguousarray(_pad_arr(_chk(W3D,'W3D').astype(np.uint8),s.ps,0))
+        w3=np.ascontiguousarray(_pad_arr(_w3_16(_chk(W3D,'W3D')),s.ps,0))
         li=np.ascontiguousarray(_pad_arr(_chk(LIGHT,'LIGHT').astype(np.uint8),s.ps,0))
         bl=np.ascontiguousarray(_pad_arr(_chk(BLIGHT,'BLIGHT').astype(np.uint8),s.ps,0))
         mac=np.asarray(MACRO);gx,gy,gz=s.ps[0]//16,s.ps[1]//16,s.ps[2]//16
@@ -1360,7 +1418,11 @@ def load_atlas(base,blocks=None):
         blocks=json.load(open(p,encoding='utf-8-sig')) if os.path.exists(p) else {}
     lst=blocks.get('blocks',[]) if isinstance(blocks,dict) else blocks
     tab={}
-    for i,e in enumerate(lst):tab[int(e.get('id',i+1))]=e
+    for i,e in enumerate(lst):
+        bid=int(e.get('id',i+1))
+        if bid<0 or bid>_BLOCK_ID_MAX:
+            raise ValueError('blocks.json 里的方块 id %r 超出范围 0..%d'%(bid,_BLOCK_ID_MAX))
+        tab[bid]=e
     nid=(max(tab)+1) if tab else 1
     TEXS=np.zeros((nid*6,16,16,3),np.uint8);TEXA=np.zeros((nid*6,16,16),np.uint8)   # id 0 = 空气，整层留透明
     emis={};names={}
@@ -1703,7 +1765,9 @@ def build_light(W3D,emissive=None,extra=None):
 def _fill(H,body,surf,ws):        # 高度图 → 体素：每列填到 H[x,z]，最上面一格换成 surf；ws 是三轴格数
     WX,WY,WZ=_check_ws(ws)
     H=np.clip(np.round(H).astype(np.int32),0,WY-1)
-    W3D=np.where(np.arange(WY)[None,:,None]<=H[:,None,:],int(body),0).astype(np.uint8)
+    if not 0<=int(body)<=_BLOCK_ID_MAX:raise ValueError('solid 方块 id %r 超出范围 0..%d'%(body,_BLOCK_ID_MAX))
+    if surf is not None and not 0<=int(surf)<=_BLOCK_ID_MAX:raise ValueError('surface 方块 id %r 超出范围 0..%d'%(surf,_BLOCK_ID_MAX))
+    W3D=np.where(np.arange(WY)[None,:,None]<=H[:,None,:],int(body),0).astype(np.uint16)
     if surf is not None:
         W3D[np.arange(WX)[:,None],H,np.arange(WZ)[None,:]]=int(surf)
     return W3D
@@ -1728,7 +1792,7 @@ def _gen_world(spec,ws):
     return W3D
 
 def load_world(spec,base='.',size=None):
-    """三种来源：world.npy 直接读 / PNG 高度图 / gen 生成器。返回 uint8 (WX,WY,WZ)。
+    """三种来源：world.npy 直接读 / PNG 高度图 / gen 生成器。返回 uint16 (WX,WY,WZ)，方块 id 0..2048。
     .npy 从数组形状取尺寸；生成器/高度图可在 world.size 写 [WX,WY,WZ]；旧场景缺省仍是 128×96×128。
     三轴 1..1024；size 参数给直连调用者兜底，优先级低于 spec['size']。"""
     if isinstance(spec,str):spec={'source':spec}
@@ -1736,10 +1800,10 @@ def load_world(spec,base='.',size=None):
     if req is None:req=size
     if req is not None:req=_check_ws(req)
     if src and str(src).lower().endswith('.npy'):
-        W3D=np.load(os.path.join(base,src)).astype(np.uint8)
+        W3D=_w3_16(np.load(os.path.join(base,src)),'world.npy')   # 旧 uint8 文件自动升位成 uint16
         ws=_check_ws(W3D.shape)
         if req is not None and ws!=req:raise ValueError('world.npy 的形状 %r 跟 world.size %r 对不上'%(ws,req))
-        return np.ascontiguousarray(W3D)
+        return W3D
     if src and str(src).lower().endswith(('.png','.jpg','.bmp')):
         WX,WY,WZ=req if req is not None else _DEFAULT_WS
         a=_png(os.path.join(base,src),size=None)[:,:,:3].astype(np.float32)
@@ -1787,7 +1851,7 @@ def make_engine(ctx,b,stat=False,rw=None,rh=None,wg=None):
     """把手里的场景包变成渲染器。ctx 要 require=430。顺手把数组规整成 C 连续——
     npy 切片、转置出来的数组不是连续的，直接喂 texture3d 会报 ndarray is not C-contiguous。"""
     r=b['render']
-    W3D=np.ascontiguousarray(b['W3D'],dtype=np.uint8)
+    W3D=_w3_16(b['W3D'])
     LIGHT=np.ascontiguousarray(b['LIGHT'],dtype=np.uint8);BLIGHT=np.ascontiguousarray(b['BLIGHT'],dtype=np.uint8)
     MACRO=np.ascontiguousarray(b['MACRO'],dtype=np.int32)
     return BoundLopeGL(ctx,W3D,LIGHT,BLIGHT,MACRO,b['TEXS'],b['TEXA'],b['S_FACE'],
