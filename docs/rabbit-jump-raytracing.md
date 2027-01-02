@@ -1,6 +1,6 @@
 # 兔跳算法：让体素光线追踪一次跳 16 格
 
-> BoundLopeGL 技术拆解 · 对应版本 v1.5.2 · 着色器源码 `shader/boundlope.glsl`
+> BoundLopeGL 技术拆解 · 算法/基准对应 v1.5.2，v1.6.0 已改为平台化外部着色器；主着色器见 `shader/boundlope-compute-Windows-Linux.glsl`
 
 BoundLopeGL 是一个完全跑在 GLSL 4.3 compute shader 里的体素光线追踪引擎：没有顶点缓冲、没有三角形、没有光栅化，一个线程 = 一个像素 = 一条射线。
 
@@ -333,14 +333,14 @@ python tools/bench.py --res 3840x2160 1920x1080 480x300 --frames 30 --rounds 5 -
 
 脚本做四件事：
 
-1. 每一档分辨率单独建 `moderngl.create_standalone_context(require=430)`；
+1. 每一档分辨率单独建独立 GL 上下文（compute 后端 `require=430`；`--backend fragment` 时 `require=410`）；
 2. `load_scene(scene, rw)` 取固定相机（`scenes/demo_big`，`pos=[64,42,8]`、`yaw=0`、`pitch=0.36`），并让 `fl` 随 `rw` 换算以保持相同 FOV；
 3. 持续预热 3 秒，让 GPU 进入 boost 时钟；
 4. 用 `GL_TIME_ELAPSED` 包住 30 次 `render()` 调用为一组，测 5 组取中位，换算 `ms = q.elapsed / 1e6`（moderngl 5.x 的 `q.elapsed` 单位是纳秒）。
 
 ### 6.2 本机数据（2027-01-01，Intel Arc 140T 核显）
 
-环境：Windows、Python 3.14.4、moderngl 5.13.0、numpy 2.5.3；引擎 `BoundLopeGL-release-v1.5.2.py`；`scenes/demo_big`；默认世界、视距 80；AO + skip16 + SDF + MIP 开，pyr 关。
+环境：Windows、Python 3.14.4、moderngl 5.13.0、numpy 2.5.3；采集时引擎为 v1.5.2（v1.6.0 的 compute 后端沿用同一路径，算法未变，数值口径可比）；`scenes/demo_big`；默认世界、视距 80；AO + skip16 + SDF + MIP 开，pyr 关。
 
 | 分辨率 | 像素数 | 中位帧时间 | FPS |
 |---|---:|---:|---:|
@@ -367,30 +367,34 @@ python tools/bench.py --res 3840x2160 1920x1080 480x300 --frames 30 --rounds 5 -
 
 ## 7. 如何修改与复现实验
 
-着色器源码在 `shader/boundlope.glsl`，单文件引擎里的着色器副本通过 `tools/embed_shader.py` 同步：
+v1.6.0 起着色器不再内嵌，直接改 `shader/` 下的平台文件：Windows/Linux 主着色器是
+`shader/boundlope-compute-Windows-Linux.glsl`，macOS 静态核心对应 `shader/boundlope-fragment-macOS.glsl`。
+v1.6.0 的 `shader/boundlope.glsl` 与 `tools/embed_shader.py` 已废弃，v1.6.0 完成后移除（期间保留为历史文件）。
 
 ```powershell
-# 改完 shader/boundlope.glsl 后，把改动嵌回某个引擎文件
-python tools/embed_shader.py BoundLopeGL-draft5.py
+# 改完 Windows/Linux 主着色器后，运行平台发布文件并按 F6 热重载（或加 --watch）
+python BoundLopeGL-v1.6.0-Windows.py scenes/demo_big --watch
 
-# 只校验 .py 里那份是否和 .glsl 一致（不同步会退出码 1）
-python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py --check
+# 编译检查全部平台 shader（GL 4.1 fragment + GL 4.3 compute）
+python tools/check_shaders.py
 ```
 
-一次最最小化的兔跳实验流程：
+一次最小化的兔跳实验流程：
 
-1. 复制一份引擎（或直接改 draft），在 `shader/boundlope.glsl` 里找 `for(int it=0;it<MAXIT;it++)`（约 344 行）；
+1. 复制一份引擎（或直接改 draft），在 `shader/boundlope-compute-Windows-Linux.glsl` 里找 `for(int it=0;it<MAXIT;it++)`；
 2. 临时把 `if(!landed&&u_skip!=0&&e16)` 的 `u_skip!=0` 去掉或把场景 `skip16` 改为 `false`，观察 480×300 与 1080p 帧时间变化；
 3. 用 1³ 暴力路径做逐像素 diff，确认任何跳跃改动没有改变画面；
-4. 把改动重新嵌入 `.py`，再跑 `python tools/bench.py`；
+4. 保存 shader 后按 F6 热重载（或重启 / `--watch`），再跑 `python tools/bench.py`；
 5. 如果测 480×300，一定按脚本默认的“高分辨率先测”顺序或先做 3 秒预热，否则你测到的是显卡低频状态。
+6. v1.6.0 若在 Windows 上验证 macOS 后端，加 `--backend fragment`；Mac 实机用 `python tools/macOS-smoke.py` 采集报告。
 
 复现材料索引：
 
-- 引擎：`BoundLopeGL-release-v1.5.2.py`（单文件）与 `BoundLopeGL-draft5.py`（同步草稿）
-- 着色器：`shader/boundlope.glsl`
-- 基准：`tools/bench.py`
-- 着色器同步：`tools/embed_shader.py`
+- 引擎：`BoundLopeGL-v1.6.0-Windows.py` / `-Linux.py` / `-macOS.py`（平台发布文件；源稿 `BoundLopeGL-draft6.py`；历史 v1.5.2 仍在原处不动）
+- 着色器：`shader/boundlope-compute-Windows-Linux.glsl`、`shader/boundlope-fragment-macOS.glsl` 及对应 present 文件
+- 基准：`tools/bench.py`（支持 `--backend` / `--shader-dir`）
+- 着色器检查：`tools/check_shaders.py`；热重载：`F6` / `--watch`
+- macOS 冒烟：`tools/macOS-smoke.py`
 - 场景：`scenes/demo_big/`（默认世界与相机）
 - 视觉一图流：[`docs/assets/performance-poster.png`](assets/performance-poster.png)
 - 20 秒实测 FPS 演示：[`docs/assets/fps-demo.gif`](assets/fps-demo.gif)（静态预览 [`assets/fps-demo-preview.png`](assets/fps-demo-preview.png)）

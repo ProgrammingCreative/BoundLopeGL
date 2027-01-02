@@ -705,6 +705,12 @@ v1.6.0 的 `tools/bench.py` 默认选中最新平台发布文件；Windows/Linux
 数值与 v1.5.2 口径可比。`--backend fragment` 可在 Windows 上验证 GL 4.1 后端正确性，但**不代表 Apple M1
 的帧率**，Mac 实测请用 `python tools/macOS-smoke.py`（或在那台机器上跑 bench）。
 
+README 里的视觉资产全部由脚本生成，不需要手工重绘：
+    python tools/bench.py --json docs/assets/benchmark.json        # 可选：更新性能数据（显卡冷却后测更准）
+    python tools/make_readme_assets.py --version 1.6.0             # 重生成海报 + 三张 SVG + GIF/预览（约 1 分钟）
+    python tools/make_readme_assets.py --version 1.6.0 --skip-gif  # 只重生成海报和 SVG（约 1 秒）
+生成物：`docs/assets/performance-poster.png`、`docs/assets/fps-demo.gif`、`docs/assets/fps-demo-preview.png`、`docs/assets/diagrams/rabbit-jump-{hierarchy,layout,flow}.svg`。海报数据来自 `docs/assets/benchmark.json`、底图来自 `docs/assets/hero-frame.jpg`；SVG 模板在 `tools/svg_templates.py`；GIF 直接调用当前平台发布文件实时录制。
+
 开发机 Intel Arc 140T 核显、`scenes/demo_big`、固定相机 `[64, 42, 8]` / yaw 0 / pitch 0.36、默认世界、视距 80、AO + skip16 + SDF + MIP 全开；每档分辨率单独建独立 GL 上下文，持续预热 3 秒后，用 `GL_TIME_ELAPSED` 包住 30 次 `render()` 为一组、测 5 组取中位（纯 GPU 帧时间）：
 
 | 分辨率 | 像素数 | 中位帧时间 | FPS |

@@ -1,0 +1,70 @@
+{
+  "version": "1.6.0",
+  "engine": "BoundLopeGL-v1.6.0-Windows.py",
+  "scene": "demo_big",
+  "backend": "compute",
+  "generated_at": "2027-01-01T18:00:00+08:00",
+  "note": "Canonical README baseline measured on the v1.5.2 compute path; v1.6.0 keeps the same Windows/Linux compute shader path. Run tools/bench.py --json docs/assets/benchmark.json on a cool GPU to refresh.",
+  "method": {
+    "frames": 30,
+    "rounds": 5,
+    "warmup_seconds": 3.0,
+    "timer": "GL_TIME_ELAPSED",
+    "statistic": "median of per-batch mean frame time",
+    "order": "3840x2160 -> 480x300"
+  },
+  "settings": {
+    "camera": [
+      64.0,
+      42.0,
+      8.0
+    ],
+    "yaw": 0.0,
+    "pitch": 0.36,
+    "ao": true,
+    "skip16": true,
+    "sdf": true,
+    "pyr": false,
+    "mip": true,
+    "view_dist": 80.0,
+    "renderer": "Intel(R) Arc(TM) 140T GPU (16GB)"
+  },
+  "rows": [
+    {
+      "width": 480,
+      "height": 300,
+      "pixels": 144000,
+      "median_ms": 0.461,
+      "fps": 2168.2
+    },
+    {
+      "width": 640,
+      "height": 400,
+      "pixels": 256000,
+      "median_ms": 0.765,
+      "fps": 1307.0
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "pixels": 2073600,
+      "median_ms": 5.238,
+      "fps": 190.9
+    },
+    {
+      "width": 2880,
+      "height": 1800,
+      "pixels": 5184000,
+      "median_ms": 12.11,
+      "fps": 82.6
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "pixels": 8294400,
+      "median_ms": 19.478,
+      "fps": 51.3
+    }
+  ],
+  "os": "Windows"
+}
