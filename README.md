@@ -1,14 +1,15 @@
 BoundLopeGL
 ===========
-一个纯计算着色器的体素光线追踪渲染引擎。
+一个纯 GPU 的体素光线追踪渲染引擎：Windows/Linux 走 OpenGL 4.3 compute，macOS 走 OpenGL 4.1
+fragment 后端（v1.6.0 跨平台版本，着色器全部外置在 `shader/`，支持扩展与热重载）。
 
-整屏像素一次 dispatch：一个线程 = 一个像素 = 一条射线。CPU 每帧只做三件事——设几个 uniform、
-发一次 dispatch、把结果纹理拿走。没有顶点缓冲，没有三角形，没有光栅化。
+compute 路径整屏像素一次 dispatch：一个线程 = 一个像素 = 一条射线；fragment 路径用一个全屏三角形，
+一个片元 = 一个像素 = 一条射线。没有顶点缓冲（只有 present 的全屏三角形），没有传统光栅化几何。
 
 名字里的 Bound 是包围盒（bounding box），也是兔子的蹦——射线不逐格爬，是一级一级跳过去的。
 
 
-![BoundLopeGL v1.5.2 性能海报：4K 51 FPS，1080p 191 FPS，核显上的纯 Python 体素光线追踪](docs/assets/performance-poster.png)
+![BoundLopeGL 性能海报（Intel Arc 140T，compute 后端实测）：4K 51 FPS，1080p 191 FPS，纯 Python 体素光线追踪](docs/assets/performance-poster.png)
 
 > 三秒看懂：480×300 **2168 FPS** · 1080p **191 FPS** · 2880×1800 **82.6 FPS** · 4K **51.3 FPS**（Intel Arc 140T 核显，固定机位实测）。20 秒实测帧率 GIF 与复现命令见[性能](#性能)。
 
@@ -39,20 +40,36 @@ BoundLopeGL
 - 自定义世界大小与视距：世界三轴各自 1..1024（`.npy` 按数组形状，生成器/高度图按 `world.size`），
   视距 1..1024、默认 80（`scene.json` 的 `render.view_dist` 或命令行 `--view-dist`）；默认 128×96×128、
   视距 80 的旧场景输出和性能不变
+- v1.6.0 跨平台：主程序不再内嵌 GLSL，按平台从 `shader/` 读取外部文件；Windows/Linux 保留 GL 4.3
+  compute 后端，macOS 新增 GL 4.1 fragment 后端（首版静态世界核心：静态实例和动态实例会明确报错）
+- 扩展系统：`extensions/*.py` 自动发现，写 `def register(api): ...` 即可；提供 `on_frame`/`on_key`/
+  `on_unload`/`command`/`state`/`capabilities`，支持模块热重载、状态保留、失败回滚
+- 着色器热重载：直接改 `shader/` 下对应平台文件，按 `F6` 或开 `--watch` 自动重编译；失败保留旧 program
+- 开发者快捷键：`F5` 全部重载、`F6` 只重载 shader、`F7` 只重载扩展
 
 
 目录结构
 --------
 仓库里
 
-shader/boundlope.glsl   着色器源码，人改的是这一份
-tools/embed_shader.py   把 .glsl 拼回 .py 里那份自包含副本（--check 只比对）
+shader/boundlope-compute-Windows-Linux.glsl          Windows/Linux 主着色器（GL 4.3 compute）
+shader/boundlope-present-vert-Windows-Linux.glsl     Windows/Linux present 顶点
+shader/boundlope-present-frag-Windows-Linux.glsl     Windows/Linux present 片元
+shader/boundlope-fragment-macOS.glsl                 macOS 主着色器（GL 4.1 fragment）
+shader/boundlope-present-vert-macOS.glsl             macOS present / 全屏顶点
+shader/boundlope-present-frag-macOS.glsl             macOS present 片元
+tools/build_release.py                               生成三个平台发布文件 + dist 目录/zip + SHA-256
+tools/check_shaders.py                               编译检查全部平台 shader（GL 4.1 + GL 4.3）
+tools/macOS-smoke.py                                 macOS 实机冒烟：报告 + 截图
+tools/bench.py                                       可复现 GPU 基准（支持 --backend/--shader-dir）
+extensions/hello.py                                  扩展示例（自动发现、热重载、state）
+docs/CROSS_PLATFORM.md                               跨平台架构、后端差异、构建与验证
+docs/EXTENSIONS.md                                   扩展 API、热重载、能力判断
 
-引擎文件里（运行那个 .py 就够，不读上面的 .glsl）
+引擎文件里（运行平台 .py + 同目录 shader/ 即可，不再内嵌 GLSL）
 
-GPU_CS        计算着色器全文（三级跳、SDF/金字塔、AO、图集、雾、混合、统计计数器），
-              由 shader/boundlope.glsl 生成出来的一份副本
 _pack_m4      体素表 → 4³ 块位掩码（bit = lx + 4*ly + 16*lz）
+_m4_tex_bytes 掩码表 → RG32UI 2D 纹理字节（fragment 后端用，GL 4.1 没有 SSBO）
 _atlas_dims   方块贴图 2D 图集尺寸计算（cols 取 2 的幂，超 2D 纹理上限报错）
 _pack_atlas2d mip 图块数组 → 2D 图集（图块号换算成行列，未用槽留 0）
 _sdf_sweep    chamfer 1/√2/√3 两遍扫描，到最近实体的距离（只低估，不高估）
@@ -61,48 +78,53 @@ _sdf_patch    改一格只重算半径 16 的窗口、写回半径 8，结果等
 _pyr_down     距离场降一层
 _pyr_build    建 4 格层和 16 格层
 _pyr_tex      距离场 → R8UI 纹理（必须整数格式，R8_UNORM 会被插值毁掉）
+_build_src    读取平台 shader 文件、注入尺寸/视距常量、按场景剥离 INS/DYN/MOD 分支
 BoundLopeGL   渲染器类：sync 世界 / render 一帧 / read 取回像素 / release 释放 /
-              spawn、dyn_tick、dyn_set、dyn_clear 管动态实例
+              reload_shaders 热重载 shader / spawn、dyn_tick、dyn_set、dyn_clear 管动态实例（compute）
+_Blit         present 全屏三角形程序包装（外部 shader，支持 reload/draw/release）
+ExtensionAPI / ExtensionManager  扩展 API 与自动发现/热重载管理器
 
-数据层（在引擎下面，引擎本身从不读文件）
+数据层（在引擎下面，引擎本身从不读场景文件，只读 shader/）
 
 build_macro(W3D)                 体素表 → 16³ 粗盒占用表，省得有人手算
 load_atlas(base, blocks=None)    blocks.json + PNG → TEXS、TEXA、S_FACE、发光 id、名字表
 load_sizes(base, blocks=None)    blocks.json 里的 size → {方块 id: (sx, sy, sz)} 浮点
 build_blocks(W3D, sizes=None)    尺寸 → (BID, BTAB)：每格归哪个方块，外加着色器要的盒子表
-                                 （见「方块大小」一节）
 load_vox(path)                   MagicaVoxel 的 .vox → 体素索引（1..255）+ 256 色调色板
 build_instances(W3D, models, insts, base)
                                  scene.json 的 models/instances → IID、MINS、MODELS、PAL
-                                 （见「模型实例」一节）
 load_appearance(path)            资源包 → look 列表：模型、k、tint、palette 覆盖、要烘的朝向
 load_behavior(path, looks)       行为包 → 实体列表；引用了不存在的 look 就在这里报错
 build_light(W3D, emissive=None)  天光与方块光，各 0..15
 load_world(spec, base=".")       .npy / PNG 高度图 / 生成器 → W3D
 load_scene(path)                 场景目录 → 一个包：数组 + 相机 + 太阳 + 开关
-make_engine(ctx, bundle)         包 → 现成的渲染器（顺手把数组变成 C 连续）
+make_engine(ctx, bundle, ..., backend=None, shader_dir=None)
+                                 包 → 现成的渲染器（可选后端与 shader 目录）
 demo_scene()                     同样的包，纯内存生成，不需要任何文件
 
-运行入口（运行那个 .py 文件时背后就是它）
+运行入口（运行平台发布 .py 文件时背后就是它）
 
-main(argv=None)                  场景目录、窗口尺寸、键盘相机、每帧渲一次
+main(argv=None)                  场景目录、窗口尺寸、命令行选项、键盘相机、每帧渲一次、扩展与热重载
+_gl_blit(ctx, shader_dir=None, backend=None)  返回 _Blit 对象（兼容旧调用入口）
 
 
 运行环境
 --------
-- 一块 OpenGL 4.3 以上的显卡（要 compute shader 和 image load/store）。开发机是 Intel Arc
-  140T，AMD、NVIDIA、Intel 都能跑
+- Windows / Linux：OpenGL 4.3 以上的显卡（compute shader + image load/store），走 GL 4.3 compute 后端。
+  开发机是 Intel Arc 140T，AMD、NVIDIA、Intel 都能跑
+- macOS：OpenGL 4.1 Core（macOS 能提供的最高版本），走 GL 4.1 fragment 后端；首版支持静态世界核心，
+  不支持静态模型实例、动态实例/动态体素与 `--stat`（会用明确错误/提示说明）
 - Python 3.10 以上
 - 依赖包：moderngl 5.x、numpy、numba、pillow、pygame-ce
 
-pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上下文，引擎直接在里面算、直接往里
-贴，所以画面不经过 CPU。显卡/驱动给不出 4.3 core 时会自动退回"读回像素交给 pygame 显示"的老路，
-画面一样、帧率低不少，会打印一行提示。
+pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL core 上下文（compute 后端用 4.3，fragment 后端用
+4.1），引擎直接在里面算、直接往里贴，所以画面不经过 CPU。显卡/驱动给不出所需 core 上下文时会自动退回
+“读回像素交给 pygame 显示”的老路，画面一样、帧率低不少，会打印一行提示。
 
 
 装环境
 ------
-没有"装个包再 import"这条路，这是一个下载下来直接运行的程序。两种拿法，依赖都自己装。
+没有“装个包再 import”这条路，这是一个下载下来直接运行的程序。两种拿法，依赖都自己装。
 
 整仓库（代码 + 着色器源码 + 文档 + requirements + 场景）：
 
@@ -110,9 +132,13 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
     cd BoundLopeGL
     pip install -r requirements.txt
 
-只要单文件（Releases 里那个裸引擎）：
+只要平台发布包（Releases 里的 `BoundLopeGL-v1.6.0-<Platform>.zip`）：
 
-    pip install moderngl numpy numba pillow pygame-ce
+    解压后保持目录完整，里面已经有平台程序、shader/、extensions/、scenes/：
+    pip install -r requirements.txt
+
+v1.6.0 起发布物不再是裸 `.py` 单文件；**平台程序必须和 `shader/` 放在一起**。历史
+`BoundLopeGL-release-v1.5.2.py` 等旧版本文件保持原样，不受影响。
 
 虚拟环境可选，只是别把全局 Python 搞脏：
 
@@ -123,66 +149,87 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 
 跑起来
 ------
-**运行你实际下载的那个文件，用它自己的名字。** 每个版本的发行文件后缀都不一样，所以命令不是固定
-的那一条：
+**运行对应平台的发布文件**（Windows 用 `-Windows`，Linux 用 `-Linux`，macOS 用 `-macOS`）：
 
-    python BoundLopeGL-release-v1.5.2.py scenes/demo    # 发行版就叫这个
-    python 你自己改的名字.py scenes/demo            # 你要是把文件改了名
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo    # Windows
+    python BoundLopeGL-v1.6.0-Linux.py scenes/demo      # Linux
+    python BoundLopeGL-v1.6.0-macOS.py scenes/demo      # macOS
 
-**scenes 文件夹必须一起下载。** 没有它就没有世界可加载，引擎没有东西可画。所以 .py 和 scenes/
-要一起下、放在同一层目录：
+**`shader/` 必须和程序在一起，`scenes/` 必须一起下载。** 推荐直接从 Releases 下载平台 zip；从仓库
+根目录运行也可以，根目录已有完整 `shader/` 与 `extensions/`：
 
-    BoundLopeGL-release-v1.5.2.py
+    BoundLopeGL-v1.6.0-Windows.py
+    shader/           平台对应的 .glsl（缺失会明确报错）
+    extensions/       hello.py 与你的扩展
     scenes/
-      demo/          scene.json、blocks.json、tex/*.png
-      demo_big/      同上，方块是 4 格大的
+      demo/           scene.json、blocks.json、tex/*.png
+      demo_big/       同上，方块是 4 格大的
 
 窗口起来以后：
 
     W A S D        贴地前后左右移动
     空格 / Shift    上升 / 下降
     移动鼠标        转头（光标锁在窗口里，不用按住任何键）
-    Esc             退出
+    F5              重载全部（shader + 扩展）
+    F6              只重载 shader
+    F7              只重载扩展
+    Esc / Q         退出
 
 帧率实时显示在标题栏上。启动比帧率看起来的慢：第一帧之前距离场要在 CPU 上建一遍（有 numba
 是几秒，没有大概一分钟），之后每一帧都是 GPU 在干活。
 
-换任意场景目录都行，窗口尺寸可选：
+换任意场景目录都行，窗口尺寸可选；命令行还支持 `--res`、`--view-dist`、`--backend`、`--shader-dir`、
+`--extensions`、`--extension`、`--no-extensions`、`--watch`：
 
-    python BoundLopeGL-release-v1.5.2.py scenes/demo_big
-    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800 --res 960 600   # 窗口 1280x800，引擎按 960x600 渲染
-    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800 --view-dist 160 # 视距改成 160 格（1..1024）
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo_big
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo 1280 800
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo 1280 800 --res 960 600
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo 1280 800 --view-dist 160
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo --watch        # 自动检查 shader/扩展变更
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo --backend fragment   # 在 Windows 上测试 fragment 后端
+    python BoundLopeGL-v1.6.0-macOS.py scenes/demo --shader-dir shader
 
-引擎默认按 480×300 渲染，窗口只是把它放大；想改渲染分辨率就加 `--res 宽 高`（宽要能被 8 整除、
-高要能被 4 整除，比如 `--res 960 600`），FOV 会按新宽度自动重算焦距，画面比例不变。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的
-那张纹理直接被一个铺满屏的三角形贴上去（最近邻采样），CPU 一个像素都不碰。所以窗口开大几乎不花钱，
-标题栏那个帧率就是真实出帧速度，不是 CPU 循环计数。视距默认 80 格，也可以加 `--view-dist N`（1..1024）
-或在场景 `render.view_dist` 里改；它只影响雾、截断和空走射线的步数，不影响默认 80 的旧场景。
+引擎默认按 480×300 渲染，窗口只是把它放大；想改渲染分辨率就加 `--res 宽 高`。compute 后端要求宽能被
+8 整除、高能被 4 整除（比如 `--res 960 600`）；fragment 后端允许任意正整数。FOV 会按新宽度自动重算焦距，
+画面比例不变。放大这一步在显卡上做：窗口本身就是 GL 上下文，算完的那张纹理直接由外部 present shader
+的铺满屏三角形贴上去（最近邻采样），CPU 一个像素都不碰。所以窗口开大几乎不花钱，标题栏那个帧率就是
+真实出帧速度，不是 CPU 循环计数。视距默认 80 格，也可以加 `--view-dist N`（1..1024）或在场景
+`render.view_dist` 里改；它只影响雾、截断和空走射线的步数，不影响默认 80 的旧场景。
 
 
 改着色器
 --------
-着色器源码在 `shader/boundlope.glsl`，单独一个文件，带 GLSL 语法高亮。引擎文件里那份 `GPU_CS`
-是它生成出来的副本——运行时不读 .glsl，一个 .py 就是全部。
+着色器不再内嵌在引擎里，全部在 `shader/` 目录，按平台/角色分文件：
 
-所以改渲染的流程是三行：
+    Windows / Linux (GL 4.3 compute)
+      shader/boundlope-compute-Windows-Linux.glsl
+      shader/boundlope-present-vert-Windows-Linux.glsl
+      shader/boundlope-present-frag-Windows-Linux.glsl
+    macOS (GL 4.1 fragment)
+      shader/boundlope-fragment-macOS.glsl
+      shader/boundlope-present-vert-macOS.glsl
+      shader/boundlope-present-frag-macOS.glsl
 
-    # 1. 编辑 shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py     # 2. 同步进引擎文件
-    python BoundLopeGL-release-v1.5.2.py scenes/demo               # 3. 跑
+改渲染只要两步：编辑对应平台文件，然后按 `F6` 热重载（或启动时加 `--watch` 自动监测）：
 
-改了 .glsl 忘了同步，画面会完全没有反应，因为跑的还是 .py 里那份旧的。检查一下就知道：
+    # 1. 编辑 shader/boundlope-compute-Windows-Linux.glsl（或 macOS 那份）
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo --watch
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py --check
+热重载会重新读取当前后端的所有相关 shader 并编译；**编译失败时旧 program 保持生效**，终端会打印
+错误和 traceback。`F5` 是 shader + 扩展全部重载，`F7` 只重载扩展。也可以直接调
+`eng.reload_shaders()` / `blit.reload()`。
 
-它只比对不写盘，两份不一致时退出码是 1，顺手把两边的行数和 SHA-256 打出来。
+不再需要 `tools/embed_shader.py` 同步；旧 `shader/boundlope.glsl` 与 `tools/embed_shader.py`
+已废弃，v1.6.0 完成后移除（期间保留为历史文件，运行时不读取）。改完跑一次编译检查：
 
-只跑引擎、不碰渲染的人不需要这一节：`shader/` 和 `tools/` 都不参与运行。
+    python tools/check_shaders.py
 
-`//@INS_BEGIN@`、`//@DYN_BEGIN@`、`//@MOD_BEGIN@` 这几对标记是编译期剥离用的，别删——
-没有实例或没有动态体素时，引擎靠它们把整段代码摘掉，摘完的着色器跟没有这个功能时逐字相同。
-它们在 .glsl 里就是普通注释，不影响编译。
+`//@INS_BEGIN@`、`//@DYN_BEGIN@`、`//@MOD_BEGIN@` 这几对标记仍是编译期剥离用的，别删——
+没有实例或没有动态体素时，引擎靠它们把整段代码摘掉；它们在 .glsl 里就是普通注释，不影响编译。
+fragment 后端首版剥离后只保留静态世界核心；静态实例/动态实例分支会被移除，并且引擎会拒绝对应输入。
+
+扩展放 `extensions/*.py`，写 `def register(api): ...` 即自动发现；详见 `docs/EXTENSIONS.md`。
+跨平台后端差异、构建发布与 macOS 验证见 `docs/CROSS_PLATFORM.md`。
 
 
 从自己的脚本里用引擎
@@ -190,12 +237,15 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 这个文件是"程序"，不是一个规规矩矩的模块，所以按路径加载它，名字随你起——文件名里带连字符也照样
 能加载：
 
-    import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.5.2.py")
-    blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
+    import importlib.util, moderngl, sys
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-v1.6.0-Windows.py")
+    blg = importlib.util.module_from_spec(spec); sys.modules["blg"] = blg; spec.loader.exec_module(blg)
 
-    ctx = moderngl.create_standalone_context(require=430)
+    ctx = moderngl.create_standalone_context(require=430)     # compute 后端
     eng = blg.BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
+    # 或 macOS fragment 后端：
+    # ctx = moderngl.create_standalone_context(require=410)
+    # eng = blg.make_engine(ctx, scene_bundle, backend="fragment")
 
     eng.render(cam=(64.0, 30.0, 64.0), yaw=0.0, pitch=1.2,
                OX=0, OZ=0, LD=(0.4, -0.8, 0.3),
@@ -214,9 +264,12 @@ pygame-ce 负责开窗口和收键鼠。窗口本身就是一个 GL 4.3 core 上
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
             sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
             IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None,
-            rw=None, rh=None, wg=None, mip=True, view_dist=FARFOG)
+            rw=None, rh=None, wg=None, mip=True, view_dist=FARFOG,
+            shader_dir=None, backend=None)
 
-    ctx      已建好的 moderngl 上下文，要 require=430
+    ctx        compute 后端要 require=430；fragment 后端要 require=410
+    shader_dir shader/ 目录；None 时按 程序旁 shader/ → 当前目录 shader/ 查找（也读 BOUNDLOPE_SHADER_DIR）
+    backend    'compute' / 'fragment' / None（按平台自动：macOS=fragment，其余=compute）
     sdf      C 分支：距离场跳跃，默认开
     pyr      D 分支：金字塔跳跃，默认关（依赖 sdf）
     skip16   A 分支：16³ 粗盒跳跃，默认开
@@ -230,7 +283,7 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
     DYNV     {look: {朝向: (z 偏移, 调色板行, 每格体素数, sx, sy, sz)}}，由 build_instances 生成：
              每个动态 look 声明的朝向都已经烘好了
     ENT      行为包里的实体列表（load_behavior），构造函数不强制要，main() 拿它去 spawn
-    rw, rh   内部分辨率，默认 480×300（宽须整除 8、高须整除 4，见「关键约定」第 6 条）
+    rw, rh   内部分辨率，默认 480×300（compute 宽须整除 8、高须整除 4；fragment 任意正整数）
     wg       持久工作组数，默认 256；每帧固定发射这么多组循环抢 8×4 tile（性能调优用）
     mip      贴图 MIP 金字塔开关，默认 True；运行时改 eng.mip = 0/1 可随时切换，0 关闭 MIP（贴图采样回到旧做法）
     view_dist 视距（格），1..1024，默认 80；雾的起点/斜率、步数上限、深度解码都跟着它走。也读场景
@@ -632,7 +685,8 @@ blocks.json：
    图集为 256 列 4096×4096（64 MB），只受 2D 边长 GL_MAX_TEXTURE_SIZE 校验约束（本机 16384）。
    改图块尺寸（16）时 mip 级数、`16>>l0`、`16.0/(eu*cn)` 这些常数要一起改。
 
-这几条都发生在 `shader/boundlope.glsl` 里，改完跑一次 `tools/embed_shader.py` 同步进 .py。
+这几条都发生在对应平台的 `shader/*` 文件里；改完按 `F6`（或 `--watch`）热重载，并用
+`python tools/check_shaders.py` 做编译检查。
 
 
 性能
@@ -645,6 +699,11 @@ blocks.json：
 可复现基准（仓库自带命令，不修改引擎）：
 
     python tools/bench.py
+    python tools/bench.py --backend fragment --res 480x300 640x400   # 测 fragment 后端
+
+v1.6.0 的 `tools/bench.py` 默认选中最新平台发布文件；Windows/Linux 的 compute 后端沿用下表同一路径，
+数值与 v1.5.2 口径可比。`--backend fragment` 可在 Windows 上验证 GL 4.1 后端正确性，但**不代表 Apple M1
+的帧率**，Mac 实测请用 `python tools/macOS-smoke.py`（或在那台机器上跑 bench）。
 
 开发机 Intel Arc 140T 核显、`scenes/demo_big`、固定相机 `[64, 42, 8]` / yaw 0 / pitch 0.36、默认世界、视距 80、AO + skip16 + SDF + MIP 全开；每档分辨率单独建独立 GL 上下文，持续预热 3 秒后，用 `GL_TIME_ELAPSED` 包住 30 次 `render()` 为一组、测 5 组取中位（纯 GPU 帧时间）：
 
@@ -751,7 +810,9 @@ v1.5.2 方块 ID 上限 2048（W3D 从 uint8 宽到 uint16 / R16UI）回归性�
   动态实例能任意轴旋转（yaw/pitch/roll），静态实例的朝向只到 90° 的整数倍；两者都不能非均匀
   缩放、不能在模型内部做半透明混合
 - 没有 CSG：两块几何相交就是相交，不做布尔运算，实例之间连重叠都不许
-- 世界三轴各自 1..1024，视距 1..1024（默认 80）；不做流式分块，1024³ 满世界很吃显存/内存；渲染分辨率默认 480×300，可用 `--res 宽 高` 或构造参数 `rw=`/`rh=` 改（宽整除 8、高整除 4）
+- 世界三轴各自 1..1024，视距 1..1024（默认 80）；不做流式分块，1024³ 满世界很吃显存/内存；渲染分辨率默认 480×300，可用 `--res 宽 高` 或构造参数 `rw=`/`rh=` 改（compute 后端宽整除 8、高整除 4；fragment 后端任意正整数）
+- macOS fragment 后端首版只支持静态世界核心：静态模型实例（IID）和动态实例/动态体素（DYNV/ENT）会明确报错，`--stat` 会自动关闭并提示；需要这些功能请在 Windows/Linux compute 后端运行
+- 发布包必须和 `shader/` 保持同级目录结构；不是裸 `.py` 单文件
 - 没有视锥/tile 剔除，每帧全屏像素全量重算
 - 透明面靠 alpha 累积，能叠的层数有限，累积到 0.95 就收束
 - 只有硬阴影（面朝向 × 光照值 × AO），没有软阴影
@@ -765,6 +826,7 @@ v1.5.2 方块 ID 上限 2048（W3D 从 uint8 宽到 uint16 / R16UI）回归性�
 - 平滑光照：天光传播的平滑版本，替换现在的逐格光照
 - RT：主命中之外的反射与阴影，软阴影挂在它下面
 - TAA：时域抗锯齿
+- macOS fragment 后端补齐静态实例与动态实例（GL 4.1 下的纹理/分支方案）
 - 三者都做成独立开关的插件，引擎本体不塞条件分支
 
 

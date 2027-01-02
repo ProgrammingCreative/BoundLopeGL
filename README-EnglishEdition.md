@@ -1,15 +1,17 @@
 BoundLopeGL
 ===========
-A voxel ray tracer that lives entirely inside a compute shader.
+A pure-GPU voxel ray tracer: Windows/Linux use OpenGL 4.3 compute, macOS uses the OpenGL 4.1
+fragment backend. v1.6.0 is the cross-platform release: all GLSL lives in external `shader/` files
+and the runner supports extensions and hot reload.
 
-The whole screen is one dispatch: one thread = one pixel = one ray. Per frame the CPU does three
-things -- set a handful of uniforms, dispatch once, hand the result texture over. No vertex
-buffers, no triangles, no rasterizer.
+On the compute path the whole screen is one dispatch: one thread = one pixel = one ray. On the
+fragment path one fullscreen triangle produces one fragment = one pixel = one ray. There are no
+vertex buffers (except the present fullscreen triangle) and no rasterized scene geometry.
 
 "Bound" is the bounding box, and also the bounce: a ray doesn't crawl cell by cell, it hops.
 
 
-![BoundLopeGL v1.5.2 performance poster: 51 FPS at 4K, 191 FPS at 1080p, pure-Python voxel ray tracing on an integrated GPU](docs/assets/performance-poster.png)
+![BoundLopeGL performance poster (Intel Arc 140T, compute backend): 51 FPS at 4K, 191 FPS at 1080p, pure-Python voxel ray tracing on an integrated GPU](docs/assets/performance-poster.png)
 
 > The 3-second version: **2,168 FPS** at 480×300 · **191 FPS** at 1080p · **82.6 FPS** at 2880×1800 · **51.3 FPS** at 4K (Intel Arc 140T integrated GPU, fixed-camera measurement). The 20-second measured FPS GIF and reproduction command are in [Performance](#performance).
 
@@ -49,68 +51,92 @@ Features
 - Custom world size and view distance: each world axis is 1..1024 (from the `.npy` shape, or `world.size`
   for generators/height maps), and view distance is 1..1024 (default 80, set via `render.view_dist`
   or `--view-dist` on the command line). Legacy 128x96x128, view-distance-80 scenes are unchanged
+- v1.6.0 cross-platform: the runner no longer embeds GLSL; shaders are loaded from `shader/` per
+  platform. Windows/Linux keep the GL 4.3 compute backend; macOS gets a GL 4.1 fragment backend
+  (first release: static-world core only; static instances and dynamic instances raise a clear error)
+- Extension system: `extensions/*.py` are auto-discovered; write `def register(api): ...` to get
+  `on_frame`/`on_key`/`on_unload`/`command`/`state`/`capabilities`, with module hot reload,
+  persistent state and failed-reload rollback
+- Shader hot reload: edit the platform file in `shader/`, press `F6`, or start with `--watch`;
+  a failed compile keeps the previous program alive
+- Developer hotkeys: `F5` reload everything, `F6` shaders only, `F7` extensions only
 
 
 Layout
 ------
 In the repository
 
-shader/boundlope.glsl   the shader source -- this is the file you edit
-tools/embed_shader.py   splices it into the self-contained copy inside the .py (--check compares only)
+shader/boundlope-compute-Windows-Linux.glsl          Windows/Linux trace shader (GL 4.3 compute)
+shader/boundlope-present-vert-Windows-Linux.glsl     Windows/Linux present vertex
+shader/boundlope-present-frag-Windows-Linux.glsl     Windows/Linux present fragment
+shader/boundlope-fragment-macOS.glsl                 macOS trace shader (GL 4.1 fragment)
+shader/boundlope-present-vert-macOS.glsl             macOS present / fullscreen vertex
+shader/boundlope-present-frag-macOS.glsl             macOS present fragment
+tools/build_release.py                               builds three platform releases + dist zips + SHA-256
+tools/check_shaders.py                               compile-checks all platform shaders (GL 4.1 + 4.3)
+tools/macOS-smoke.py                                 macOS smoke test: report + screenshot
+tools/bench.py                                       reproducible GPU benchmark (--backend/--shader-dir)
+extensions/hello.py                                  example extension (auto load, reload, state)
+docs/CROSS_PLATFORM.md                               cross-platform architecture, backends, build, verify
+docs/EXTENSIONS.md                                   extension API, hot reload, capability checks
 
-Inside the engine file (running that .py is all you need; .glsl is never read at run time)
+Inside the engine file (run the platform .py with shader/ next to it; no embedded GLSL anymore)
 
-GPU_CS        the full compute shader (three-level hops, SDF/pyramid, AO, atlas, fog, blending,
-              statistics counters), generated from shader/boundlope.glsl
 _pack_m4      voxel array -> 4^3 block bitmask (bit = lx + 4*ly + 16*lz)
-_atlas_dims   block-texture 2D atlas sizing (power-of-two columns, errors past the 2D texture limit)
+_m4_tex_bytes mask array -> RG32UI 2D texture bytes (fragment backend; GL 4.1 has no SSBO)
+_atlas_dims   block-texture 2D atlas sizing (power-of-two columns, errors past the 2D limit)
 _pack_atlas2d mip tile array -> 2D atlas (tile index to row/column mapping, unused slots stay 0)
 _sdf_sweep    chamfer 1/sqrt2/sqrt3, two sweeps, distance to the nearest solid cell
-              (always underestimates, never overshoots)
 _sdf_full     recompute the whole field
-_sdf_patch    recompute a radius-16 window for one changed cell, write back radius 8;
-              equivalent to a full rebuild
-_pyr_down      downsample the field one level
-_pyr_build     build the 4-cell and 16-cell levels
-_pyr_tex       field -> R8UI textures (integer format only; R8_UNORM gets filtered and is ruined)
-BoundLopeGL   the renderer class: sync world / render one frame / read pixels back / release /
-              spawn, dyn_tick, dyn_set, dyn_clear for dynamic instances
+_sdf_patch    recompute a radius-16 window for one changed cell, write back radius 8
+_pyr_down     downsample the field one level
+_pyr_build    build the 4-cell and 16-cell levels
+_pyr_tex      field -> R8UI textures (integer format only)
+_build_src    loads the platform shader file, injects size/view-dist constants, strips INS/DYN/MOD
+BoundLopeGL   renderer class: sync world / render one frame / read pixels / release /
+              reload_shaders / spawn, dyn_tick, dyn_set, dyn_clear (compute backend)
+_Blit         present fullscreen-triangle wrapper using external shaders (reload/draw/release)
+ExtensionAPI / ExtensionManager  extension API and auto-discovery / hot-reload manager
 
-Data layer (scenes, below the engine; the engine itself never reads a file)
+Data layer (scenes, below the engine; the engine itself only reads shader/ at runtime)
 
-build_macro(W3D)                 voxel array -> 16^3 brick occupancy, so nobody computes it by hand
+build_macro(W3D)                 voxel array -> 16^3 brick occupancy
 load_atlas(base, blocks=None)    blocks.json + PNG -> TEXS, TEXA, S_FACE, emissive ids, names
-load_sizes(base, blocks=None)    blocks.json "size" fields -> {block id: (sx, sy, sz)} in floats
-build_blocks(W3D, sizes=None)    sizes -> (BID, BTAB): which block owns each cell, plus the box
-                                 table the shader intersects (see Block sizes)
-load_vox(path)                   MagicaVoxel .vox -> voxel indices (1..255) + a 256-color palette
+load_sizes(base, blocks=None)    blocks.json "size" fields -> {block id: (sx, sy, sz)}
+build_blocks(W3D, sizes=None)    sizes -> (BID, BTAB): per-cell block owner + shader box table
+load_vox(path)                   MagicaVoxel .vox -> voxel indices (1..255) + 256-color palette
 build_instances(W3D, models, insts, base)
                                  scene.json "models"/"instances" -> IID, MINS, MODELS, PAL
-                                 (see Voxel models)
 load_appearance(path)            resource pack -> looks: model, k, tint, palette overrides, rots
-load_behavior(path, looks)       behavior pack -> entities; an unknown look raises right here
+load_behavior(path, looks)       behavior pack -> entities; unknown look raises here
 build_light(W3D, emissive=None)  sky light and block light, 0..15 each
-load_world(spec, base=".")       .npy / PNG heightmap / procedural generator -> W3D
+load_world(spec, base=".")       .npy / PNG heightmap / generator -> W3D
 load_scene(path)                 scene folder -> bundle with arrays, camera, sun, flags
-make_engine(ctx, bundle)         bundle -> a ready renderer (also forces C-contiguous arrays)
+make_engine(ctx, bundle, ..., backend=None, shader_dir=None)
+                                 bundle -> a ready renderer (optional backend / shader folder)
 demo_scene()                     the same bundle, built with no files at all
 
-Runner (what sits behind running the .py file)
+Runner (behind running the platform release .py)
 
-main(argv=None)                  scene folder, window size, keyboard camera, one render per frame
+main(argv=None)                  scene folder, window size, CLI flags, keyboard camera, extensions/reload
+_gl_blit(ctx, shader_dir=None, backend=None)  returns a _Blit object (compatibility entry point)
 
 
 Requirements
 ------------
-- A GPU with OpenGL 4.3 or newer (compute shaders plus image load/store). Development machine is
-  an Intel Arc 140T; AMD, NVIDIA and Intel all work.
+- Windows / Linux: a GPU with OpenGL 4.3 or newer (compute shaders plus image load/store), using
+  the GL 4.3 compute backend. Development machine is an Intel Arc 140T; AMD, NVIDIA and Intel work
+- macOS: OpenGL 4.1 Core (the highest macOS offers), using the GL 4.1 fragment backend. The first
+  release supports the static-world core only; static instances, dynamic instances/voxels and
+  `--stat` are rejected or disabled with a clear message
 - Python 3.10 or newer
 - Packages: moderngl 5.x, numpy, numba, pillow, pygame-ce
 
-pygame-ce opens the window and collects input. The window itself is a GL 4.3 core context, so the
-engine computes and presents inside it and no pixels go through the CPU. If the GPU or driver cannot
-provide 4.3 core, the runner falls back to the old path (read the frame back, let pygame scale and
-blit it): same image, much lower frame rate, and it prints a one-line notice.
+pygame-ce opens the window and collects input. The window itself is a GL core context (4.3 for the
+compute backend, 4.1 for the fragment backend), so the engine computes and presents inside it and no
+pixels go through the CPU. If the GPU or driver cannot provide the required core context, the runner
+falls back to the old path (read the frame back, let pygame scale and blit it): same image, much
+lower frame rate, and it prints a one-line notice.
 
 
 Setting up
@@ -118,15 +144,19 @@ Setting up
 There is nothing to install as a package and nothing to import: this is a program you download
 and run. Two ways to get it, and you install dependencies yourself either way.
 
-Full repository (code + shader source + README + requirements + scenes):
+Full repository (code + shader source + docs + requirements + scenes):
 
     git clone <repository url> BoundLopeGL
     cd BoundLopeGL
     pip install -r requirements.txt
 
-Single file (the bare engine from Releases):
+Platform release package (the `BoundLopeGL-v1.6.0-<Platform>.zip` in Releases):
 
-    pip install moderngl numpy numba pillow pygame-ce
+    Unpack it and keep the folder intact (engine + shader/ + extensions/ + scenes/ are included):
+    pip install -r requirements.txt
+
+Since v1.6.0 the release is no longer a bare single `.py`; **the platform program must sit next to
+`shader/`**. Historical files such as `BoundLopeGL-release-v1.5.2.py` remain untouched.
 
 A virtual environment is optional but keeps your global Python clean:
 
@@ -137,77 +167,95 @@ A virtual environment is optional but keeps your global Python clean:
 
 Running it
 ----------
-Run the file you actually downloaded, by its own name. Releases are named with a suffix, so the
-command is not always the same one:
+Run the release file for your platform (`-Windows`, `-Linux` or `-macOS`):
 
-    python BoundLopeGL-release-v1.5.2.py scenes/demo    # that is the release file name
-    python whatever-you-renamed-it.py scenes/demo   # if you renamed the file
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo    # Windows
+    python BoundLopeGL-v1.6.0-Linux.py scenes/demo      # Linux
+    python BoundLopeGL-v1.6.0-macOS.py scenes/demo      # macOS
 
-The scenes folder is required. Without it there is no world to load and the engine has nothing
-to draw, so download scenes/ together with the .py file and keep the two side by side:
+**`shader/` must stay next to the program, and `scenes/` is required.** The platform zips include
+everything; running from the repository root also works because the root has the full `shader/`
+and `extensions/` folders:
 
-    BoundLopeGL-release-v1.5.2.py
+    BoundLopeGL-v1.6.0-Windows.py
+    shader/           platform GLSL files (missing files raise a clear error)
+    extensions/       hello.py and your extensions
     scenes/
-      demo/          scene.json, blocks.json, tex/*.png
-      demo_big/      the same, with 4-cell blocks
+      demo/           scene.json, blocks.json, tex/*.png
+      demo_big/       same, with 4-cell blocks
 
 Controls, once the window is up:
 
     W A S D        move along the ground
     Space / Shift  up / down
     mouse          look around (the cursor is grabbed by the window, nothing to hold)
-    Esc            quit
+    F5             reload everything (shaders + extensions)
+    F6             reload shaders only
+    F7             reload extensions only
+    Esc / Q        quit
 
 The title bar carries the live frame rate. Startup is slower than the frame rate suggests: the
 distance field is built on the CPU before the first frame -- seconds with numba, closer to a
 minute without it. After that every frame is GPU work.
 
-Any scene folder works, and the window size is optional:
+Any scene folder works, and the window size is optional. CLI flags also include `--res`,
+`--view-dist`, `--backend`, `--shader-dir`, `--extensions`, `--extension`, `--no-extensions` and
+`--watch`:
 
-    python BoundLopeGL-release-v1.5.2.py scenes/demo_big
-    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800
-    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800 --res 960 600   # window 1280x800, engine renders at 960x600
-    python BoundLopeGL-release-v1.5.2.py scenes/demo 1280 800 --view-dist 160 # view distance 160 cells (1..1024)
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo_big
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo 1280 800
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo 1280 800 --res 960 600
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo 1280 800 --view-dist 160
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo --watch
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo --backend fragment   # test fragment backend on Windows
+    python BoundLopeGL-v1.6.0-macOS.py scenes/demo --shader-dir shader
 
 By default the engine renders at 480x300 and the window only scales that up. To change the render
-resolution pass `--res W H` (W must be divisible by 8, H by 4, e.g. `--res 960 600`); the focal
-length is recomputed from the horizontal FOV for the new width, so the framing stays the same. The scaling happens on the
-GPU: the window itself is the GL context, and the finished texture is drawn by one fullscreen
-triangle with nearest-neighbour sampling, so no pixel ever goes through the CPU. A larger window
-therefore costs almost nothing, and the fps in the title bar is a real frame rate, not a CPU loop
-counter. View distance defaults to 80 cells and can be changed with `--view-dist N` (1..1024) or with
-`render.view_dist` in the scene; it only affects fog, clipping and the number of empty-ray steps,
-never legacy scenes that keep the default 80.
+resolution pass `--res W H`. The compute backend requires W divisible by 8 and H by 4 (e.g.
+`--res 960 600`); the fragment backend accepts any positive W/H. The focal length is recomputed from
+the horizontal FOV for the new width, so framing stays the same. The upscale happens on the GPU: the
+window is the GL context and the finished texture is drawn by the external present pass's fullscreen
+triangle with nearest-neighbour sampling, so no pixel goes through the CPU. A larger window therefore
+costs almost nothing, and the fps in the title bar is a real frame rate. View distance defaults to 80
+cells and can be changed with `--view-dist N` (1..1024) or `render.view_dist` in the scene; it only
+affects fog, clipping and empty-ray steps, never legacy scenes that keep the default 80.
 
 
 Editing the shader
 ------------------
-The shader source lives in `shader/boundlope.glsl`, a file of its own with GLSL syntax
-highlighting. The `GPU_CS` block inside the engine file is a copy generated from it -- .glsl is
-never read at run time, one .py is still the whole program.
+Shaders are no longer embedded in the engine. They live in `shader/`, split by platform and role:
 
-So changing anything about rendering is three lines:
+    Windows / Linux (GL 4.3 compute)
+      shader/boundlope-compute-Windows-Linux.glsl
+      shader/boundlope-present-vert-Windows-Linux.glsl
+      shader/boundlope-present-frag-Windows-Linux.glsl
+    macOS (GL 4.1 fragment)
+      shader/boundlope-fragment-macOS.glsl
+      shader/boundlope-present-vert-macOS.glsl
+      shader/boundlope-present-frag-macOS.glsl
 
-    # 1. edit shader/boundlope.glsl
-    python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py     # 2. splice it into the engine
-    python BoundLopeGL-release-v1.5.2.py scenes/demo               # 3. run
+Editing rendering is two steps: edit the platform file, then press `F6` (or start with `--watch`):
 
-Edit the .glsl and forget step 2, and the picture will not change at all, because the .py is still
-running the old copy. One command tells you where you stand:
+    # 1. edit shader/boundlope-compute-Windows-Linux.glsl (or the macOS one)
+    python BoundLopeGL-v1.6.0-Windows.py scenes/demo --watch
 
-    python tools/embed_shader.py BoundLopeGL-release-v1.5.2.py --check
+Hot reload re-reads and compiles the shaders for the active backend; **if compilation fails the old
+program stays active** and the error and traceback are printed. `F5` reloads shaders + extensions,
+`F7` reloads extensions only. You can also call `eng.reload_shaders()` / `blit.reload()` directly.
 
-It compares without writing, exits with code 1 when the two disagree, and prints both line counts
-and SHA-256 hashes.
+`tools/embed_shader.py` is no longer needed. The old `shader/boundlope.glsl` and
+`tools/embed_shader.py` are deprecated and will be removed after v1.6.0 is complete (they remain as
+historical files for now and are never read at run time). Compile-check everything with:
 
-If you only run the engine and never touch rendering, you can skip this section entirely:
-`shader/` and `tools/` play no part in running it.
+    python tools/check_shaders.py
 
-The `//@INS_BEGIN@`, `//@DYN_BEGIN@` and `//@MOD_BEGIN@` marker pairs are there for compile-time
-stripping -- leave them alone. When a world has no instances or no dynamic voxels, the engine uses
-them to cut entire blocks out, and the stripped shader is character-for-character identical to a
-version that never had the feature. In .glsl they are ordinary comments and do not affect
-compilation.
+The `//@INS_BEGIN@`, `//@DYN_BEGIN@` and `//@MOD_BEGIN@` marker pairs are still used for compile-time
+stripping -- leave them alone. In .glsl they are ordinary comments. On the fragment backend the
+first release strips down to the static-world core; static/dynamic instance branches are removed and
+the engine rejects those inputs with a clear error.
+
+Drop extensions into `extensions/*.py` with `def register(api): ...`; see `docs/EXTENSIONS.md`.
+See `docs/CROSS_PLATFORM.md` for backend differences, release builds and macOS verification.
 
 
 Using the engine from your own script
@@ -215,12 +263,15 @@ Using the engine from your own script
 The file is a program, not a tidy module, so import it by path under whatever name you like --
 that works even when the file name contains dashes:
 
-    import importlib.util, moderngl
-    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-release-v1.5.2.py")
-    blg = importlib.util.module_from_spec(spec); spec.loader.exec_module(blg)
+    import importlib.util, moderngl, sys
+    spec = importlib.util.spec_from_file_location("blg", "BoundLopeGL-v1.6.0-Windows.py")
+    blg = importlib.util.module_from_spec(spec); sys.modules["blg"] = blg; spec.loader.exec_module(blg)
 
-    ctx = moderngl.create_standalone_context(require=430)
+    ctx = moderngl.create_standalone_context(require=430)     # compute backend
     eng = blg.BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE)
+    # Or the macOS fragment backend:
+    # ctx = moderngl.create_standalone_context(require=410)
+    # eng = blg.make_engine(ctx, scene_bundle, backend="fragment")
 
     eng.render(cam=(64.0, 30.0, 64.0), yaw=0.0, pitch=1.2,
                OX=0, OZ=0, LD=(0.4, -0.8, 0.3),
@@ -240,9 +291,12 @@ API
 BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
             sdf=True, pyr=False, skip16=True, stat=False, BID=None, BTAB=None,
             IID=None, MINS=None, MODELS=None, PAL=None, DYNV=None, ENT=None,
-            rw=None, rh=None, wg=None, mip=True, view_dist=FARFOG)
+            rw=None, rh=None, wg=None, mip=True, view_dist=FARFOG,
+            shader_dir=None, backend=None)
 
-    ctx      an existing moderngl context, created with require=430
+    ctx       compute backend: require=430; fragment backend: require=410
+    shader_dir shader/ folder; None resolves program-dir shader/ -> cwd shader/ (also BOUNDLOPE_SHADER_DIR)
+    backend    'compute' / 'fragment' / None (auto: macOS=fragment, otherwise compute)
     sdf      branch C, distance-field hop, on by default
     pyr      branch D, pyramid hop, off by default (depends on sdf)
     skip16   branch A, 16^3 brick hop, on by default
@@ -258,7 +312,8 @@ BoundLopeGL(ctx, W3D, LIGHT, BLIGHT, MACRO, TEXS, TEXA, S_FACE,
              every dynamic look already baked for each orientation it declared
     ENT      entities from the behavior pack (load_behavior); never required by the constructor,
              they are just what main() feeds to spawn
-    rw, rh   internal render resolution, default 480x300 (W divisible by 8, H by 4; see Invariants #6)
+    rw, rh   internal render resolution, default 480x300 (compute: W divisible by 8, H by 4;
+             fragment: any positive integers)
     wg       number of persistent workgroups, default 256; a fixed pool loops over 8x4 tiles
     mip      texture mip-pyramid switch, default True; toggle at run time with `eng.mip = 0/1`,
              0 disables mip-mapping (sampling falls back to the pre-mip path)
@@ -740,8 +795,8 @@ Invariants (read this before touching the shader)
    (64 MB), subject only to the 2D GL_MAX_TEXTURE_SIZE check (16384 here). If you change the tile
    size (16), update the level count and constants such as `16>>l0` and `16.0/(eu*cn)` together.
 
-All of these live in `shader/boundlope.glsl`; after editing, run `tools/embed_shader.py` to splice
-it into the .py.
+All of these live in the matching platform file under `shader/`; after editing press `F6` (or use
+`--watch`) to hot reload, and run `python tools/check_shaders.py` as a compile check.
 
 
 Performance
@@ -754,6 +809,12 @@ Performance
 Reproducible benchmark (shipped in the repo, engine untouched):
 
     python tools/bench.py
+    python tools/bench.py --backend fragment --res 480x300 640x400   # test the fragment backend
+
+The v1.6.0 `tools/bench.py` selects the latest platform release by default. On Windows/Linux the
+compute backend uses the same path as the table below, so the numbers stay comparable to v1.5.2.
+`--backend fragment` validates the GL 4.1 backend on Windows but **does not represent Apple M1 frame
+rates**; measure on the Mac with `python tools/macOS-smoke.py` (or run bench there).
 
 Development machine Intel Arc 140T integrated GPU, `scenes/demo_big`, fixed camera `[64, 42, 8]` / yaw 0 / pitch 0.36, default world, view distance 80, AO + skip16 + SDF + MIP on. Each resolution gets its own standalone GL context; after a 3-second sustained warmup, one `GL_TIME_ELAPSED` query wraps 30 `render()` calls, 5 batches, median reported (pure GPU frame time):
 
@@ -880,7 +941,9 @@ Limitations
   non-uniform scaling or translucency inside a model
 - No CSG: two pieces of geometry just intersect, there is no boolean operator, and instances are
   not even allowed to overlap each other
-- World axes are 1..1024 each and view distance is 1..1024 (default 80); there is no streaming/chunking, and a full 1024^3 world is heavy on VRAM/RAM; render resolution defaults to 480x300 and can be changed with `--res W H` or constructor args `rw=`/`rh=` (W divisible by 8, H by 4)
+- World axes are 1..1024 each and view distance is 1..1024 (default 80); there is no streaming/chunking, and a full 1024^3 world is heavy on VRAM/RAM; render resolution defaults to 480x300 and can be changed with `--res W H` or constructor args `rw=`/`rh=` (compute: W divisible by 8, H by 4; fragment: any positive integers)
+- The macOS fragment backend (first release) supports the static-world core only: static model instances (IID) and dynamic instances/voxels (DYNV/ENT) raise a clear error, and `--stat` is disabled with a notice; run those scenes on the Windows/Linux compute backend
+- Release packages must keep `shader/` next to the engine program; this is no longer a bare single `.py`
 - No frustum or tile culling; every pixel is recomputed every frame
 - Blended faces rely on alpha accumulation, so only a limited number of layers stack up before
   the ray terminates at 0.95
