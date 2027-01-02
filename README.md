@@ -13,6 +13,12 @@ compute 路径整屏像素一次 dispatch：一个线程 = 一个像素 = 一条
 
 > 三秒看懂：480×300 **2168 FPS** · 1080p **191 FPS** · 2880×1800 **82.6 FPS** · 4K **51.3 FPS**（Intel Arc 140T 核显，固定机位实测）。20 秒实测帧率 GIF 与复现命令见[性能](#性能)。
 
+**v1.6.0 一图看懂**
+
+![三级兔跳结构：16³ 粗盒 → 4³ 块位掩码 → 1³ 精确格](docs/assets/diagrams/rabbit-jump-hierarchy.svg)
+
+*图：Windows/Linux 的 GL 4.3 compute 与 macOS 的 GL 4.1 fragment 共用同一套三级兔跳算法（矢量图由 `tools/make_readme_assets.py` 生成）；主循环流程和 64-bit 位布局见 [docs/rabbit-jump-raytracing.md](docs/rabbit-jump-raytracing.md)。*
+
 
 特性
 ----
@@ -62,6 +68,9 @@ tools/build_release.py                               生成三个平台发布文
 tools/check_shaders.py                               编译检查全部平台 shader（GL 4.1 + GL 4.3）
 tools/macOS-smoke.py                                 macOS 实机冒烟：报告 + 截图
 tools/bench.py                                       可复现 GPU 基准（支持 --backend/--shader-dir）
+tools/make_readme_assets.py                           一键重生成 README 海报 / GIF / 预览 / 三张 SVG
+tools/svg_templates.py                                三张兔跳 SVG 模板（改图改这里，不手改生成物）
+docs/assets/                                         生成器读写的视觉资产（benchmark.json / hero-frame.jpg / png / gif / svg）
 extensions/hello.py                                  扩展示例（自动发现、热重载、state）
 docs/CROSS_PLATFORM.md                               跨平台架构、后端差异、构建与验证
 docs/EXTENSIONS.md                                   扩展 API、热重载、能力判断
@@ -694,7 +703,11 @@ blocks.json：
 
 ![四档分辨率实测画面（GIF 静态预览）](docs/assets/fps-demo-preview.png)
 
-**20 秒实测帧率演示**：[看 GIF（约 6 MB）](docs/assets/fps-demo.gif)。四段各 5 秒——480×300 → 1920×1080 → 2880×1800 → 3840×2160；左下角是录制时用 `GL_TIME_ELAPSED` 实测的 GPU 帧率（会随视角和显卡时钟状态浮动），固定机位基准见下表。视频版只挂 B 站「编程王国」这一条：[《什么?!纯Python代码的体素渲染引擎，核显，竟跑出2000多帧!》](https://www.bilibili.com/video/BV1y3C2zYEmi/)。
+**20 秒实测帧率演示**：[看 GIF（约 6 MB）](docs/assets/fps-demo.gif)。
+
+![20 秒实测帧率演示：480×300 → 1920×1080 → 2880×1800 → 3840×2160](docs/assets/fps-demo.gif)
+
+四段各 5 秒——480×300 → 1920×1080 → 2880×1800 → 3840×2160；左下角是录制时用 `GL_TIME_ELAPSED` 实测的 GPU 帧率（会随视角和显卡时钟状态浮动），固定机位基准见下表。视频版只挂 B 站「编程王国」这一条：[《什么?!纯Python代码的体素渲染引擎，核显，竟跑出2000多帧!》](https://www.bilibili.com/video/BV1y3C2zYEmi/)。
 
 可复现基准（仓库自带命令，不修改引擎）：
 
